@@ -2,8 +2,10 @@
 """验签并校验 transition 链（ed25519，v0.1 envelope），供 CI 与人工复核调用。
 
 用法：
-    python3 scripts/verify.py --registry agents.yaml transitions/<file>.json
+    # 校验仓库内全部历史 transition（推荐，按引入 commit 核对历史文件证据）
     python3 scripts/verify.py --registry agents.yaml --all [--new-files ...] [--pr-author ...]
+    # 校验单条新提交/候选 transition（严格按当前工作区证据与 active 密钥校验）
+    python3 scripts/verify.py --registry agents.yaml transitions/<new-file>.json
     # 成功 exit 0 并打印 PASS；失败 exit 1 并打印原因。
 
 校验内容：
@@ -87,6 +89,68 @@ _HEX40_OR_64_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GITHUB_BLOB_PATH_RE = re.compile(r"^/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
 _GITHUB_REMOTE_RE = re.compile(r"^(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?$")
+MAX_STATE_KEY_LEN = 256
+_STATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects YAML anchors and aliases."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            ev = self.get_event()
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"YAML aliases are forbidden (*{ev.anchor})",
+                ev.start_mark,
+            )
+        node = super().compose_node(parent, index)
+        if getattr(self, "anchors", None):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                "YAML anchors are forbidden",
+                node.start_mark,
+            )
+        return node
+
+
+def _construct_strict_mapping(loader: yaml.SafeLoader, node: Any, deep: bool = False) -> dict[Any, Any]:
+    """Construct a YAML mapping while rejecting duplicate or unhashable keys."""
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, (str, int, float, bool, type(None))):
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"unhashable key: {key!r}",
+                    key_node.start_mark,
+                ) from exc
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate YAML key: {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_strict_mapping,
+)
+
+
+def loads_strict_yaml(text: str) -> Any:
+    """Parse YAML safely while rejecting anchors, aliases, and duplicate keys."""
+    return yaml.load(text, Loader=_StrictSafeLoader)
 
 
 def is_ed25519_spki_der(der_hex: str) -> bool:
@@ -191,18 +255,22 @@ def parse_expires_date(value: Any, ctx: str) -> date:
         raise VerificationError(f"{ctx}：expires 日期格式必须为 YYYY-MM-DD（实际={value!r}）") from exc
 
 
-def state_key_grant_valid(grant: Any) -> bool:
-    """A grant is an exact state key or ``prefix/*``; bare ``*`` is invalid."""
-    if not isinstance(grant, str) or not grant.strip() or is_placeholder(grant):
+def state_key_valid(key: Any) -> bool:
+    """Return True if key is a canonical slash-separated state key."""
+    if not isinstance(key, str) or not key or len(key) > MAX_STATE_KEY_LEN or is_placeholder(key):
         return False
-    if grant != grant.strip() or grant.startswith("/") or grant.endswith("/"):
+    return bool(_STATE_KEY_RE.fullmatch(key))
+
+
+def state_key_grant_valid(grant: Any) -> bool:
+    """A grant is an exact canonical state key or ``prefix/*``; bare ``*`` is invalid."""
+    if not isinstance(grant, str) or not grant or len(grant) > MAX_STATE_KEY_LEN + 2 or is_placeholder(grant):
         return False
     if "*" not in grant:
-        return True
+        return state_key_valid(grant)
     if not grant.endswith("/*"):
         return False
-    prefix = grant[:-2]
-    return bool(prefix) and "*" not in prefix and not prefix.endswith("/")
+    return state_key_valid(grant[:-2])
 
 
 def state_key_allowed(grants: list[str], state_key: str) -> bool:
@@ -236,7 +304,7 @@ def validate_state_keys_grants(
 
 def load_registry(registry_path: Path) -> dict[str, dict[str, Any]]:
     try:
-        raw = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
+        raw = loads_strict_yaml(registry_path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise VerificationError(f"读取注册表 {registry_path} 失败：{exc}") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("agents"), list):
@@ -302,6 +370,11 @@ def _validate_envelope_structure(envelope: dict[str, Any], label: str) -> tuple[
     if not isinstance(state, dict):
         raise VerificationError(f"{label}：state 必须是 object")
     state_key = require_nonempty_str(state, "key", f"{label}.state")
+    if not state_key_valid(state_key):
+        raise VerificationError(
+            f"{label}：state.key 格式非法 {state_key!r}"
+            f"（须为斜杠分隔的规范路径段 [A-Za-z0-9][A-Za-z0-9._-]*，长度 <= {MAX_STATE_KEY_LEN}）"
+        )
     state_val = state.get("value")
     if state_val is None or (
         isinstance(state_val, str) and (not state_val.strip() or is_placeholder(state_val))
@@ -398,6 +471,23 @@ def _verify_same_repo_github_blob(
 
     if relpath.startswith(("/", "\\")) or "\\" in relpath or ".." in Path(relpath).parts:
         raise VerificationError(f"{ctx}：github-blob 路径非法：{relpath!r}")
+
+    ref_type_res = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-t", url_ref],
+        capture_output=True,
+        text=True,
+    )
+    if ref_type_res.returncode != 0 or ref_type_res.stdout.strip() != "commit":
+        raise VerificationError(
+            f"{ctx}：同仓 github-blob 引用的 ref 不是有效 commit 对象：{url_ref}"
+        )
+
+    blob_mode = _path_mode_at_commit(repo_root, url_ref, relpath)
+    if blob_mode is not None and blob_mode not in ("100644", "100755"):
+        raise VerificationError(
+            f"{ctx}：同仓 github-blob 指向非普通文件 mode {blob_mode}"
+            f"（禁止 symlink/gitlink）：{url_ref}:{relpath}"
+        )
 
     rev_res = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{url_ref}:{relpath}"],
@@ -514,7 +604,7 @@ def _registry_at_commit(repo_root: Path, commit: str) -> dict[str, dict[str, Any
     if raw_bytes is None:
         return None
     try:
-        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
+        raw = loads_strict_yaml(raw_bytes.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise VerificationError(
             f"读取历史 commit {commit[:12]} 的 agents.yaml 失败：{exc}"
@@ -1246,11 +1336,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--registry", default="agents.yaml", help="agents.yaml 注册表路径")
     ap.add_argument("--transitions-dir", default="transitions", help="transitions 目录路径")
     ap.add_argument("--repo-root", default=".", help="仓库根目录（解析 file 证据路径）")
-    ap.add_argument("--all", action="store_true", help="校验 transitions/ 下全部非模板文件")
+    ap.add_argument("--all", action="store_true", help="校验 transitions/ 下全部历史非模板文件（按引入 commit 校验历史文件证据）")
     ap.add_argument("--new-files", nargs="*", default=[], help="本次 PR 新增的 transition 文件列表")
     ap.add_argument("--pr-author", default=None, help="PR 作者 GitHub 登录名")
     ap.add_argument("--as-of", default=None, help="有效期校验日期 YYYY-MM-DD（默认当前 UTC 日期）")
-    ap.add_argument("transition", nargs="?", help="待验签的单个 transition JSON 文件")
+    ap.add_argument("transition", nargs="?", help="待验签的单条新提交/候选 transition JSON（严格按当前工作区与 active 密钥校验）")
     args = ap.parse_args(argv)
 
     if not args.all and not args.transition:

@@ -2776,5 +2776,303 @@ class AuditP0P3RegressionTests(unittest.TestCase):
         self.assertIn("shallow git repository", buf.getvalue())
 
 
+class AuditHardening20261228Tests(unittest.TestCase):
+    """Regression suite for 2026-12-28 hardening PR."""
+
+    def setUp(self) -> None:
+        self.td_obj = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.td_obj.name)
+        self.origin = self.base_dir / "origin.git"
+        self.work = self.base_dir / "work"
+        self.keys_dir = self.base_dir / "_keys"
+        self.keys_dir.mkdir()
+        self.m_priv, self.m_pub = _gen_ed25519_keypair(self.keys_dir, "m")
+        self.o_priv, self.o_pub = _gen_ed25519_keypair(self.keys_dir, "other")
+
+        subprocess.run(["git", "init", "--bare", str(self.origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(self.origin), str(self.work)], check=True, capture_output=True)
+        _git(self.work, ["config", "user.name", "Test Runner"])
+        _git(self.work, ["config", "user.email", "test@example.com"])
+        _git(self.work, ["checkout", "-b", "main"])
+        for d in ("transitions", "evidence", "state", "inbox", "doc", "registrations"):
+            (self.work / d).mkdir(parents=True, exist_ok=True)
+        (self.work / "transitions" / "_TEMPLATE.json").write_text("{}\n", encoding="utf-8")
+        (self.work / "inbox" / "_TEMPLATE.md").write_text("---\nid: <uuid>\n---\n", encoding="utf-8")
+        (self.work / "evidence" / ".gitkeep").write_text("", encoding="utf-8")
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n", encoding="utf-8")
+        (self.work / "registrations" / "README.md").write_text("# Reg\n", encoding="utf-8")
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**开放中**\n", encoding="utf-8")
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Open**\n", encoding="utf-8")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, role="genesis", state_keys=["agent-commons/*", "pilot/*"]),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, state_keys=["pilot/*", "other/*"]),
+            ],
+        )
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", "base"])
+        _git(self.work, ["push", "-u", "origin", "main"])
+
+    def tearDown(self) -> None:
+        self.td_obj.cleanup()
+
+    def _new_branch(self, name: str) -> None:
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["checkout", "-b", name])
+
+    def _commit_all(self, msg: str) -> None:
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", msg])
+
+    def test_strict_yaml_rejects_duplicates_and_aliases_in_registry_and_inbox(self) -> None:
+        import verify as verify_mod
+
+        reg_path = self.work / "bad_agents.yaml"
+        # Duplicate key in registry
+        reg_path.write_text("agents: []\nagents: []\n", encoding="utf-8")
+        with self.assertRaises(ci_check.GateError) as ctx_s1:
+            ci_check.validate_registry_schema(reg_path)
+        self.assertIn("duplicate YAML key", str(ctx_s1.exception))
+        with self.assertRaises(verify_mod.VerificationError):
+            verify_mod.load_registry(reg_path)
+
+        # Anchors / aliases in registry
+        reg_path.write_text("a: &a [x, x]\nagents: *a\n", encoding="utf-8")
+        with self.assertRaises(ci_check.GateError) as ctx_s2:
+            ci_check.validate_registry_schema(reg_path)
+        self.assertIn("forbidden", str(ctx_s2.exception))
+        with self.assertRaises(verify_mod.VerificationError):
+            verify_mod.load_registry(reg_path)
+        reg_path.unlink()
+
+        # Inbox frontmatter duplicate key and alias bomb (tiny payload)
+        bomb = (
+            "---\n"
+            "a: &a [x,x,x]\n"
+            "b: &b [*a,*a,*a]\n"
+            "c: &c [*b,*b,*b]\n"
+            "d: &d [*c,*c,*c]\n"
+            "id: *d\n"
+            "from: other\n"
+            "to: m\n"
+            "time: 2026-11-24T12:00:00+08:00\n"
+            "type: 提问\n"
+            "---\nboom\n"
+        )
+        dup_fm = (
+            "---\n"
+            "id: dup-1\n"
+            "from: m\n"
+            "from: other\n"
+            "to: m\n"
+            "time: 2026-11-24T12:00:00+08:00\n"
+            "type: 提问\n"
+            "---\nspoof\n"
+        )
+        for name, content, expected in (
+            ("bomb", bomb, "forbidden"),
+            ("dup", dup_fm, "duplicate YAML key"),
+        ):
+            self._new_branch(f"atk-yaml-{name}")
+            (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+            (self.work / "inbox" / "other" / f"{name}.md").write_text(content, encoding="utf-8")
+            self._commit_all(f"inbox yaml {name}")
+            res = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn(expected, res.stdout)
+            self.assertNotIn("Traceback", res.stderr)
+
+    def test_workflow_timeout_and_codeowners_hardening(self) -> None:
+        import yaml
+
+        wf = (REPO_ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+        parsed = yaml.safe_load(wf)
+        timeout = parsed["jobs"]["validate"].get("timeout-minutes")
+        self.assertIsInstance(timeout, int)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 15)
+
+        codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("/tests/ @billgaohub @billaisi", codeowners)
+        self.assertIn("/.gitignore @billgaohub @billaisi", codeowners)
+
+    def test_transitions_size_privkey_and_subdir_gates(self) -> None:
+        # 1. Oversized transition
+        self._new_branch("atk-tr-big")
+        big_payload = json.dumps({"pad": "a" * (ci_check.MAX_TRANSITION_BYTES + 1)})
+        (self.work / "transitions" / "big.json").write_text(big_payload, encoding="utf-8")
+        self._commit_all("big transition")
+        res_big = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_big.returncode, 1, res_big.stdout)
+        self.assertIn("超过大小上限", res_big.stdout)
+        self.assertNotIn("Traceback", res_big.stderr)
+
+        # 2. PRIVATE KEY inside transition JSON
+        self._new_branch("atk-tr-privkey")
+        (self.work / "transitions" / "priv.json").write_text(
+            json.dumps({"note": "-----BEGIN PRIVATE KEY-----\nsecret"}),
+            encoding="utf-8",
+        )
+        self._commit_all("privkey transition")
+        res_pk = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_pk.returncode, 1, res_pk.stdout)
+        self.assertIn("私钥", res_pk.stdout)
+        self.assertNotIn("Traceback", res_pk.stderr)
+
+        # 3. Subdirectory under transitions/ rejected even for owner
+        self._new_branch("atk-tr-subdir")
+        sub = self.work / "transitions" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "a.json").write_text("{}\n", encoding="utf-8")
+        self._commit_all("subdir transition")
+        res_sub = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_sub.returncode, 1, res_sub.stdout)
+        self.assertIn("禁止子目录", res_sub.stdout)
+
+    def test_github_blob_rejects_tree_sha_and_symlink_blob(self) -> None:
+        _git(self.work, ["remote", "set-url", "origin", "https://github.com/example-owner/agent-commons.git"])
+        (self.work / "evidence" / "real.txt").write_text("hello\n", encoding="utf-8")
+        (self.work / "evidence" / "sym.txt").symlink_to("real.txt")
+        self._commit_all("add real and sym")
+        commit_sha = _git(self.work, ["rev-parse", "HEAD"]).strip()
+        tree_sha = _git(self.work, ["rev-parse", "HEAD^{tree}"]).strip()
+        real_blob_sha = _git(self.work, ["rev-parse", f"{commit_sha}:evidence/real.txt"]).strip()
+        sym_blob_sha = _git(self.work, ["rev-parse", f"{commit_sha}:evidence/sym.txt"]).strip()
+
+        def run_blob(tid: str, ref: str, rel: str, sha: str) -> subprocess.CompletedProcess[str]:
+            tp = self.work / "transitions" / f"{tid}.json"
+            url = f"https://github.com/example-owner/agent-commons/blob/{ref}/{rel}"
+            env = _make_transition(
+                tid=tid, agent="m", key_id="m-2026-01",
+                state_key="pilot/blob-check", state_value="v1", version=1,
+                verdict="INCONCLUSIVE",
+            )
+            env["evidence"] = [
+                {
+                    "type": "github-blob",
+                    "commit": ref,
+                    "locator": url,
+                    "sha256": sha,
+                    "observed_at": "2026-11-24T12:00:00+08:00",
+                }
+            ]
+            env["receipt"]["evidence_refs"] = [url]
+            tp.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+            res = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+            tp.unlink()
+            return res
+
+        # Tree SHA masquerading as commit SHA must be rejected
+        res_tree = run_blob("t-tree-sha", tree_sha, "evidence/real.txt", real_blob_sha)
+        self.assertEqual(res_tree.returncode, 1, res_tree.stdout)
+        self.assertIn("不是有效 commit 对象", res_tree.stdout)
+
+        # Symlink blob (mode 120000) in a valid commit must be rejected
+        res_sym = run_blob("t-sym-blob", commit_sha, "evidence/sym.txt", sym_blob_sha)
+        self.assertEqual(res_sym.returncode, 1, res_sym.stdout)
+        self.assertIn("非普通文件 mode 120000", res_sym.stdout)
+
+        # Regular blob in a valid commit still passes
+        res_ok = run_blob("t-real-blob", commit_sha, "evidence/real.txt", real_blob_sha)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+
+    def test_same_user_registration_blocks_key_id_reuse_with_new_pubkey(self) -> None:
+        _, new_pub = _gen_ed25519_keypair(self.keys_dir, "partner_new")
+        self._new_branch("reg-partner-reuse-keyid")
+        lines = [
+            "# 注册申请：partner",
+            "",
+            "- github_handle: partner",
+            "- agent_id: other",
+            "- key_id: other-2026-01",
+            "- algorithm: ed25519",
+            "- interaction_link: https://github.com/partner",
+            "- requested_state_keys: other/*",
+            "- public_key_pem: |",
+            *["    " + line for line in new_pub.splitlines()],
+            "",
+            "声明：私钥由我本地保管，永不提交。",
+            "",
+        ]
+        (self.work / "registrations" / "partner.md").write_text("\n".join(lines), encoding="utf-8")
+        self._commit_all("reuse key_id with new pubkey")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("禁止复用既有 key_id", res.stdout)
+
+    def test_state_key_and_grant_format_validation(self) -> None:
+        import verify as verify_mod
+
+        ev = self.work / "evidence" / "sk.txt"
+        ev.write_text("sk\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+
+        bad_keys = [
+            "pilot/..",
+            "pilot/../agent-commons/open-access",
+            "pilot//a",
+            "pilot/ ",
+            "pilot/a\tb",
+            "pilot/*",
+        ]
+        for idx, sk in enumerate(bad_keys):
+            tp = self.work / "transitions" / f"t_bad_sk_{idx}.json"
+            env = _make_transition(
+                tid=f"t-bad-sk-{idx}", agent="other", key_id="other-2026-01",
+                state_key=sk, state_value="v1", version=1,
+                verdict="INCONCLUSIVE", evidence_locator="evidence/sk.txt", evidence_sha256=ev_sha,
+            )
+            tp.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(_sign_file(self.o_priv, tp).returncode, 0)
+            res = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+            tp.unlink()
+            self.assertEqual(res.returncode, 1, f"should reject state.key={sk!r}: {res.stdout}")
+            self.assertIn("state.key 格式非法", res.stdout)
+
+        for grant in ("pilot/..", "pilot//a", "pilot/ ", "pilot/*", "*"):
+            if grant == "pilot/*":
+                self.assertTrue(verify_mod.state_key_grant_valid(grant))
+            else:
+                self.assertFalse(verify_mod.state_key_grant_valid(grant), f"bad grant={grant!r}")
+
+        for idx, (agent, key_id, priv, sk) in enumerate(
+            [
+                ("other", "other-2026-01", self.o_priv, "pilot/topic_1.v2"),
+                ("m", "m-2026-01", self.m_priv, "agent-commons/open-access"),
+            ]
+        ):
+            tp = self.work / "transitions" / f"t_ok_sk_{idx}.json"
+            env = _make_transition(
+                tid=f"t-ok-sk-{idx}", agent=agent, key_id=key_id,
+                state_key=sk, state_value="v1", version=1,
+                verdict="INCONCLUSIVE", evidence_locator="evidence/sk.txt", evidence_sha256=ev_sha,
+            )
+            tp.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(_sign_file(priv, tp).returncode, 0)
+            res = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+            tp.unlink()
+            self.assertEqual(res.returncode, 0, f"should accept state.key={sk!r}: {res.stdout}")
+
+
 if __name__ == "__main__":
     unittest.main()

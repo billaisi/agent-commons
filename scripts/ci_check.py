@@ -31,6 +31,7 @@ from verify import (  # noqa: E402
     is_ed25519_spki_der,
     is_placeholder,
     load_registry,
+    loads_strict_yaml,
     normalize_public_key_pem,
     parse_expires_date,
     parse_iso8601_tz,
@@ -48,9 +49,17 @@ ALLOWED_AGENT_STATUSES = frozenset({"active", "pending", "revoked"})
 ALLOWED_FILE_MODES = frozenset({"100644", "100755"})
 MAX_INBOX_BYTES = 65536
 MAX_EVIDENCE_BYTES = 1048576
+MAX_TRANSITION_BYTES = 131072
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _REGISTRY_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+
+
+def _short_repr(value: Any, limit: int = 120) -> str:
+    text = repr(value)
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
 
 
 class GateError(Exception):
@@ -136,7 +145,7 @@ def _git_ls_tree_names(repo_root: Path, ref: str, path: str) -> list[str]:
 
 def validate_registry_schema(registry_path: Path) -> None:
     try:
-        raw = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
+        raw = loads_strict_yaml(registry_path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise GateError(f"agents.yaml 解析失败：{exc}") from exc
 
@@ -475,6 +484,23 @@ def validate_new_evidence_files(repo_root: Path, diff_range: str) -> int:
     return checked
 
 
+def validate_new_transition_file(path: Path, rel_path: str) -> None:
+    """Reject oversized, binary, non-UTF-8, or private-key-like transition files."""
+    raw = path.read_bytes()
+    if len(raw) > MAX_TRANSITION_BYTES:
+        raise GateError(
+            f"{rel_path}：transition 文件超过大小上限 {MAX_TRANSITION_BYTES} 字节（实际={len(raw)}）"
+        )
+    if b"\0" in raw:
+        raise GateError(f"{rel_path}：transition 文件含二进制内容")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GateError(f"{rel_path}：transition 文件必须是 UTF-8 文本") from exc
+    if "PRIVATE KEY" in text:
+        raise GateError(f"{rel_path}：含私钥样式内容，私钥永不提交仓库")
+
+
 def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -> None:
     raw = path.read_bytes()
     if len(raw) > MAX_INBOX_BYTES or b"\0" in raw:
@@ -489,7 +515,7 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
     if not m:
         raise GateError(f"{rel_path}：缺少合法 YAML frontmatter（必须以 --- 开头并成对闭合）")
     try:
-        fm = yaml.safe_load(m.group(1))
+        fm = loads_strict_yaml(m.group(1))
     except Exception as exc:  # noqa: BLE001
         raise GateError(f"{rel_path}：frontmatter YAML 解析失败：{exc}") from exc
     if not isinstance(fm, dict):
@@ -498,11 +524,11 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
     for req in ("id", "from", "to"):
         val = fm.get(req)
         if not isinstance(val, str) or not val.strip() or is_placeholder(val):
-            raise GateError(f"{rel_path}：frontmatter 字段 {req!r} 无效或为占位符（{val!r}）")
+            raise GateError(f"{rel_path}：frontmatter 字段 {req!r} 无效或为占位符（{_short_repr(val)}）")
 
     if fm["from"] != expected_agent_id:
         raise GateError(
-            f"{rel_path}：frontmatter from={fm['from']!r} 与发送者身份 {expected_agent_id!r} 不一致"
+            f"{rel_path}：frontmatter from={_short_repr(fm['from'])} 与发送者身份 {expected_agent_id!r} 不一致"
         )
 
     time_val = fm.get("time")
@@ -518,7 +544,7 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
     msg_type = fm.get("type")
     if msg_type not in ALLOWED_INBOX_TYPES:
         raise GateError(
-            f"{rel_path}：frontmatter type 必须属于 {sorted(ALLOWED_INBOX_TYPES)}（实际={msg_type!r}）"
+            f"{rel_path}：frontmatter type 必须属于 {sorted(ALLOWED_INBOX_TYPES)}（实际={_short_repr(msg_type)}）"
         )
 
     if msg_type in ("证据", "evidence"):
@@ -660,6 +686,13 @@ def validate_registration_content(
                 raise GateError(
                     f"{rel_path}：github_user {handle!r} 已登记为 agent "
                     f"{entry.get('agent_id')!r}（distinct 核查）"
+                )
+            if (
+                entry.get("key_id") == fields["key_id"]
+                and normalize_public_key_pem(entry.get("public_key_pem")) != der
+            ):
+                raise GateError(
+                    f"{rel_path}：key_id {fields['key_id']!r} 已在 agents.yaml 绑定另一把公钥（禁止复用既有 key_id 替换公钥，轮换密钥请递增 key_id）"
                 )
             if (
                 entry.get("key_id") != fields["key_id"]
@@ -942,6 +975,9 @@ def run_pull_request_checks(
                 )
             if not primary.endswith(".json"):
                 raise GateError(f"transitions/ 只允许 .json 文件：{primary}")
+            if "/" in primary[len("transitions/") :]:
+                raise GateError(f"transitions/ 只允许顶层 .json 文件，禁止子目录：{primary}")
+            validate_new_transition_file(repo_root / primary, primary)
             added_transitions.append(Path(primary))
 
         # 3.5 已被 transition 引用的 type=file evidence/ 文件必须 append-only（禁止 M/D/R/C/T）
