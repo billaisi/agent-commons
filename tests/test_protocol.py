@@ -2273,7 +2273,11 @@ class AuditP0P3RegressionTests(unittest.TestCase):
         tp3.unlink()
 
     def test_p0_validate_workflow_hardening_static(self) -> None:
+        import yaml
         wf = (REPO_ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+        parsed = yaml.safe_load(wf)
+        self.assertIsInstance(parsed, dict)
+        self.assertIn("validate", parsed.get("jobs", {}))
         import re
         uses = re.findall(r"uses:\s*([^\s#]+)", wf)
         self.assertTrue(uses)

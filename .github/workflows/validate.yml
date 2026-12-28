@@ -32,7 +32,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install deps
-        run: pip install --only-binary=:all: pyyaml==6.0.5
+        run: "pip install --only-binary=:all: pyyaml==6.0.5"
 
       - name: Run protocol and governance checks (base scripts only)
         env:
