@@ -23,10 +23,12 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from canonical import loads_strict_json  # noqa: E402
 from render_state import check_state  # noqa: E402
 from verify import (  # noqa: E402
     RESERVED_STATE_PREFIX,
     VerificationError,
+    is_ed25519_spki_der,
     is_placeholder,
     load_registry,
     normalize_public_key_pem,
@@ -44,7 +46,10 @@ ALLOWED_AGENT_STATUSES = frozenset({"active", "pending", "revoked"})
 # would let an append-only path be rewritten by editing its target, and
 # gitlinks (160000) smuggle a submodule reference past the whitelist.
 ALLOWED_FILE_MODES = frozenset({"100644", "100755"})
+MAX_INBOX_BYTES = 65536
+MAX_EVIDENCE_BYTES = 1048576
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_REGISTRY_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
 
@@ -72,6 +77,63 @@ def _run_git(repo_root: Path, args: list[str]) -> str:
     return res.stdout
 
 
+def _run_git_bytes(repo_root: Path, args: list[str]) -> bytes:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        raise GateError(
+            f"git {' '.join(args)} 失败：{res.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    return res.stdout
+
+
+def _parse_name_status_z(raw: bytes) -> list[tuple[str, list[str]]]:
+    fields = raw.split(b"\0")
+    entries: list[tuple[str, list[str]]] = []
+    i = 0
+    while i < len(fields):
+        status_raw = fields[i]
+        i += 1
+        if not status_raw:
+            continue
+        status = status_raw.decode("utf-8", "replace")
+        n_paths = 2 if status[:1] in ("R", "C") else 1
+        paths = [
+            fields[i + k].decode("utf-8", "replace") for k in range(n_paths)
+        ]
+        i += n_paths
+        entries.append((status, paths))
+    return entries
+
+
+def _git_diff_name_only(
+    repo_root: Path, diff_range: str, paths: list[str] | None = None
+) -> list[str]:
+    args = ["diff", "--no-renames", "--name-only", "-z", diff_range]
+    if paths:
+        args.extend(["--", *paths])
+    raw = _run_git_bytes(repo_root, args)
+    return [f.decode("utf-8", "replace") for f in raw.split(b"\0") if f]
+
+
+def _git_diff_name_status(
+    repo_root: Path, diff_range: str, paths: list[str] | None = None
+) -> list[tuple[str, list[str]]]:
+    args = ["diff", "--no-renames", "--name-status", "-z", diff_range]
+    if paths:
+        args.extend(["--", *paths])
+    return _parse_name_status_z(_run_git_bytes(repo_root, args))
+
+
+def _git_ls_tree_names(repo_root: Path, ref: str, path: str) -> list[str]:
+    raw = _run_git_bytes(
+        repo_root, ["ls-tree", "-r", "--name-only", "-z", ref, "--", path]
+    )
+    return [f.decode("utf-8", "replace") for f in raw.split(b"\0") if f]
+
+
 def validate_registry_schema(registry_path: Path) -> None:
     try:
         raw = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
@@ -84,7 +146,7 @@ def validate_registry_schema(registry_path: Path) -> None:
     seen_keys: set[str] = set()
     seen_agents: dict[str, str] = {}
     seen_pubkeys: dict[str, str] = {}
-    genesis_count = 0
+    genesis_agents: set[str] = set()
     for idx, entry in enumerate(raw["agents"]):
         if not isinstance(entry, dict):
             raise GateError(f"agents[{idx}] 必须是 mapping")
@@ -121,6 +183,10 @@ def validate_registry_schema(registry_path: Path) -> None:
                 raise GateError(
                     f"agents[{idx}] ({key_id}) public_key_pem 无法被 openssl 解析"
                 )
+            if not is_ed25519_spki_der(normalized_pem):
+                raise GateError(
+                    f"agents[{idx}] ({key_id}) public_key_pem 不是 Ed25519 公钥"
+                )
             prev_key_id = seen_pubkeys.get(normalized_pem)
             if prev_key_id is not None:
                 raise GateError(
@@ -137,7 +203,10 @@ def validate_registry_schema(registry_path: Path) -> None:
             if not isinstance(val, str) or not val.strip() or is_placeholder(val):
                 raise GateError(f"agents[{idx}].{str_field} 不能是空值或模板占位符：{val!r}")
 
-        if status == "active":
+        if not _REGISTRY_AGENT_ID_RE.match(agent_id):
+            raise GateError(f"agents[{idx}].agent_id 格式非法：{agent_id!r}")
+
+        if status in ("active", "revoked"):
             gh_user = entry["github_user"]
             prev_user = seen_agents.get(agent_id)
             if prev_user is not None and not _same_github_user(prev_user, gh_user):
@@ -150,16 +219,28 @@ def validate_registry_schema(registry_path: Path) -> None:
             raise GateError(f"agents[{idx}].algorithm 必须为 'ed25519'")
 
         scope = entry.get("scope")
-        if not isinstance(scope, list) or not scope or any(not isinstance(s, str) or is_placeholder(s) for s in scope):
+        if (
+            not isinstance(scope, list)
+            or not scope
+            or any(
+                not isinstance(s, str)
+                or not s.strip()
+                or s != s.strip()
+                or is_placeholder(s)
+                for s in scope
+            )
+        ):
             raise GateError(f"agents[{idx}].scope 必须是非空有效路径列表")
 
         role = entry.get("role")
         if role is not None and role not in ("genesis", "member"):
             raise GateError(f"agents[{idx}].role 非法：{role!r}（仅 genesis/member）")
         if role == "genesis":
-            genesis_count += 1
-            if genesis_count > 1:
-                raise GateError("agents.yaml 只能有一个 role=genesis 身份")
+            genesis_agents.add(agent_id)
+            if len(genesis_agents) > 1:
+                raise GateError(
+                    f"agents.yaml 只能有一个 role=genesis 身份（agent_id 冲突：{sorted(genesis_agents)}）"
+                )
 
         state_keys = entry.get("state_keys")
         if not isinstance(state_keys, list) or not state_keys:
@@ -285,7 +366,7 @@ def validate_tree_file_modes(repo_root: Path, ref: str = "HEAD") -> int:
 
 
 def _normalize_repo_posix(raw_path: str) -> str:
-    cleaned = raw_path.strip().replace("\\", "/")
+    cleaned = raw_path.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return PurePosixPath(cleaned).as_posix()
@@ -311,16 +392,13 @@ def _collect_referenced_file_evidence(
 ) -> set[str]:
     referenced: set[str] = set()
 
-    base_files = _run_git(
-        repo_root, ["ls-tree", "-r", "--name-only", base_target, "--", "transitions/"]
-    ).splitlines()
+    base_files = _git_ls_tree_names(repo_root, base_target, "transitions/")
     for rel in base_files:
-        rel = rel.strip()
         if not rel or not rel.endswith(".json") or PurePosixPath(rel).name == "_TEMPLATE.json":
             continue
         raw_text = _run_git(repo_root, ["show", f"{base_target}:{rel}"])
         try:
-            env = json.loads(raw_text)
+            env = loads_strict_json(raw_text)
         except Exception as exc:  # noqa: BLE001
             raise GateError(f"base 分支 {rel} JSON 解析失败：{exc}") from exc
         referenced.update(_extract_file_evidence_locators(env))
@@ -330,7 +408,7 @@ def _collect_referenced_file_evidence(
         if not target.is_file():
             continue
         try:
-            env = json.loads(target.read_text(encoding="utf-8"))
+            env = loads_strict_json(target.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
             raise GateError(f"新增 {rel_path} JSON 解析失败：{exc}") from exc
         referenced.update(_extract_file_evidence_locators(env))
@@ -348,9 +426,7 @@ def validate_evidence_append_only(
     pr_author: str,
     repo_owner: str,
 ) -> int:
-    ev_entries = _parse_name_status(
-        _run_git(repo_root, ["diff", "--name-status", diff_range, "--", "evidence/"])
-    )
+    ev_entries = _git_diff_name_status(repo_root, diff_range, ["evidence/"])
     if not ev_entries:
         return 0
 
@@ -375,8 +451,40 @@ def validate_evidence_append_only(
     return 0
 
 
+def validate_new_evidence_files(repo_root: Path, diff_range: str) -> int:
+    """Reject oversized or private-key-like evidence files added/modified in a PR."""
+    ev_entries = _git_diff_name_status(repo_root, diff_range, ["evidence/"])
+    checked = 0
+    for status, paths in ev_entries:
+        if status[:1] not in ("A", "M"):
+            continue
+        rel_path = paths[-1]
+        if rel_path == "evidence/.gitkeep":
+            continue
+        target = repo_root / rel_path
+        if not target.is_file():
+            continue
+        raw = target.read_bytes()
+        if len(raw) > MAX_EVIDENCE_BYTES:
+            raise GateError(
+                f"{rel_path}：证据文件超过大小上限 {MAX_EVIDENCE_BYTES} 字节（实际={len(raw)}）"
+            )
+        if b"PRIVATE KEY" in raw:
+            raise GateError(f"{rel_path}：含私钥样式内容，私钥永不提交仓库")
+        checked += 1
+    return checked
+
+
 def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -> None:
-    text = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    if len(raw) > MAX_INBOX_BYTES or b"\0" in raw:
+        raise GateError(f"{rel_path}：inbox 消息过大或含二进制内容")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GateError(f"{rel_path}：inbox 消息必须是 UTF-8 文本") from exc
+    if "PRIVATE KEY" in text:
+        raise GateError(f"{rel_path}：含私钥样式内容，私钥永不提交仓库")
     m = _FRONTMATTER_RE.match(text)
     if not m:
         raise GateError(f"{rel_path}：缺少合法 YAML frontmatter（必须以 --- 开头并成对闭合）")
@@ -428,9 +536,11 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
             )
 
 
-def _registration_field(text: str, name: str) -> str | None:
-    m = re.search(rf"^-\s*{re.escape(name)}:\s*(.+?)\s*$", text, re.MULTILINE)
-    return m.group(1).strip() if m else None
+def _registration_field_all(text: str, name: str) -> list[str]:
+    return [
+        m.strip()
+        for m in re.findall(rf"^-\s*{re.escape(name)}:\s*(.+?)\s*$", text, re.MULTILINE)
+    ]
 
 
 def validate_registration_content(
@@ -461,35 +571,57 @@ def validate_registration_content(
     if "PRIVATE KEY" in text:
         raise GateError(f"{rel_path}：含私钥样式内容，私钥永不提交仓库")
 
+    reg_dir = repo_root / "registrations"
+    if reg_dir.is_dir():
+        target_name_lower = PurePosixPath(rel_path).name.lower()
+        matches = [
+            p.name
+            for p in reg_dir.iterdir()
+            if p.is_file() and p.name.lower() == target_name_lower
+        ]
+        if len(matches) > 1:
+            raise GateError(
+                f"{rel_path}：registrations/ 存在大小写冲突文件：{sorted(matches)}"
+            )
+
     handle = PurePosixPath(rel_path).stem
-    fields = {
-        name: _registration_field(text, name)
-        for name in (
-            "github_handle",
-            "agent_id",
-            "key_id",
-            "algorithm",
-            "interaction_link",
-            "requested_state_keys",
-        )
-    }
-    for name, value in fields.items():
+    fields: dict[str, str] = {}
+    for name in (
+        "github_handle",
+        "agent_id",
+        "key_id",
+        "algorithm",
+        "interaction_link",
+        "requested_state_keys",
+    ):
+        found = _registration_field_all(text, name)
+        if len(found) != 1:
+            raise GateError(
+                f"{rel_path}：注册字段 {name} 必须出现且仅出现一次（实际={len(found)}）"
+            )
+        value = found[0]
         if not value or is_placeholder(value):
             raise GateError(f"{rel_path}：注册字段 {name} 缺失或为占位符")
+        fields[name] = value
+
     if not _same_github_user(fields["github_handle"], handle):
         raise GateError(
             f"{rel_path}：github_handle {fields['github_handle']!r} 与文件名 {handle!r} 不一致"
         )
     if not is_owner and not _same_github_user(handle, pr_author):
         raise GateError(f"{rel_path}：注册文件 handle 与 PR 作者 {pr_author!r} 不一致")
-    if not _AGENT_ID_RE.match(fields["agent_id"] or ""):
+    if not _AGENT_ID_RE.match(fields["agent_id"]):
         raise GateError(f"{rel_path}：agent_id 格式非法：{fields['agent_id']!r}")
+    if not re.fullmatch(rf"{re.escape(fields['agent_id'])}-\d{{4}}-\d{{2,}}", fields["key_id"]):
+        raise GateError(
+            f"{rel_path}：key_id 格式非法：{fields['key_id']!r}（须为 <agent_id>-<YYYY>-<序号>）"
+        )
     if fields["algorithm"] != "ed25519":
         raise GateError(f"{rel_path}：algorithm 必须为 ed25519")
-    link = fields["interaction_link"] or ""
+    link = fields["interaction_link"]
     if not re.match(r"^https?://[^\s<>]+$", link):
         raise GateError(f"{rel_path}：interaction_link 必须是公开 http(s) 链接")
-    for grant in (fields["requested_state_keys"] or "").split(","):
+    for grant in fields["requested_state_keys"].split(","):
         grant = grant.strip()
         if not state_key_grant_valid(grant):
             raise GateError(f"{rel_path}：requested_state_keys 条目非法：{grant!r}")
@@ -503,6 +635,11 @@ def validate_registration_content(
     if "声明" not in text and "Declaration" not in text:
         raise GateError(f"{rel_path}：缺少声明段（见 join/REGISTRATION_TEMPLATE.md）")
 
+    begin_count = len(re.findall(r"-----BEGIN PUBLIC KEY-----", text))
+    if begin_count != 1:
+        raise GateError(
+            f"{rel_path}：public_key_pem 必须有且仅有一个 PEM 公钥块（实际={begin_count}）"
+        )
     pem_match = re.search(
         r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", text, re.DOTALL
     )
@@ -513,22 +650,37 @@ def validate_registration_content(
         raise GateError(f"{rel_path}：public_key_pem 无法被 openssl 解析")
     # Ed25519 SPKI DER is a fixed 44 bytes with a fixed prefix; anything
     # else (RSA/EC) could register but never verify a signature.
-    if len(der) != 88 or not der.startswith("302a300506032b6570032100"):
+    if not is_ed25519_spki_der(der):
         raise GateError(f"{rel_path}：public_key_pem 不是 Ed25519 公钥")
 
     for entry in base_agents.values():
         same_user = _same_github_user(entry.get("github_user"), handle)
-        if same_user and entry.get("agent_id") != fields["agent_id"]:
-            raise GateError(
-                f"{rel_path}：github_user {handle!r} 已登记为 agent "
-                f"{entry.get('agent_id')!r}（distinct 核查）"
-            )
-        if not same_user and normalize_public_key_pem(
-            entry.get("public_key_pem")
-        ) == der:
-            raise GateError(
-                f"{rel_path}：公钥已在 agents.yaml 登记（公钥全局唯一，CI 强制）"
-            )
+        if same_user:
+            if entry.get("agent_id") != fields["agent_id"]:
+                raise GateError(
+                    f"{rel_path}：github_user {handle!r} 已登记为 agent "
+                    f"{entry.get('agent_id')!r}（distinct 核查）"
+                )
+            if (
+                entry.get("key_id") != fields["key_id"]
+                and normalize_public_key_pem(entry.get("public_key_pem")) == der
+            ):
+                raise GateError(
+                    f"{rel_path}：公钥已在 agents.yaml 登记为 {entry.get('key_id')!r}（公钥全局唯一，CI 强制）"
+                )
+        else:
+            if entry.get("agent_id") == fields["agent_id"]:
+                raise GateError(
+                    f"{rel_path}：agent_id {fields['agent_id']!r} 已被其他用户登记"
+                )
+            if entry.get("key_id") == fields["key_id"]:
+                raise GateError(
+                    f"{rel_path}：key_id {fields['key_id']!r} 已被其他用户登记"
+                )
+            if normalize_public_key_pem(entry.get("public_key_pem")) == der:
+                raise GateError(
+                    f"{rel_path}：公钥已在 agents.yaml 登记（公钥全局唯一，CI 强制）"
+                )
 
 
 def _join_status(text: str) -> str | None:
@@ -551,6 +703,20 @@ def _base_file_text(repo_root: Path, base_target: str, rel_path: str) -> str | N
         text=True,
     )
     return res.stdout if res.returncode == 0 else None
+
+
+def validate_join_bilingual_status(repo_root: Path) -> str:
+    """Ensure JOIN.md and JOIN.en.md agree on open/paused when present."""
+    statuses: dict[str, str | None] = {}
+    for rel in ("JOIN.md", "JOIN.en.md"):
+        target = repo_root / rel
+        if target.is_file():
+            statuses[rel] = _join_status(target.read_text(encoding="utf-8"))
+    if not statuses:
+        return "join-status: no JOIN file, skipped"
+    if len(set(statuses.values())) > 1 or None in statuses.values():
+        raise GateError(f"JOIN 状态不一致或无法识别：{statuses}（中英须同步）")
+    return f"join-status: {next(iter(statuses.values()))}"
 
 
 def validate_pause_switch(
@@ -621,9 +787,7 @@ def validate_non_owner_path_whitelist(
     Deletes/renames/copies and governance paths are never whitelisted.
     Returns the number of whitelisted changed paths.
     """
-    entries = _parse_name_status(
-        _run_git(repo_root, ["diff", "--name-status", diff_range])
-    )
+    entries = _git_diff_name_status(repo_root, diff_range)
     own_registration = f"registrations/{pr_author}.md"
     checked = 0
     for status, paths in entries:
@@ -631,7 +795,10 @@ def validate_non_owner_path_whitelist(
         path = paths[-1]
         allowed = False
         if len(paths) == 1 and code in ("A", "M"):
-            if path.lower() == own_registration.lower():
+            if (
+                path.lower() == own_registration.lower()
+                and path.lower() != "registrations/readme.md"
+            ):
                 allowed = True
             elif active_agent_ids and code == "A":
                 if any(
@@ -680,11 +847,7 @@ def run_pull_request_checks(
     _run_git(repo_root, ["rev-parse", "--verify", base_target])
 
     diff_range = f"{base_target}...HEAD"
-    changed_files = [
-        line.strip()
-        for line in _run_git(repo_root, ["diff", "--name-only", diff_range]).splitlines()
-        if line.strip()
-    ]
+    changed_files = _git_diff_name_only(repo_root, diff_range)
 
     # 0. 文件 mode 门禁（所有作者）：symlink/gitlink 不得进入仓库，
     # 否则 append-only 路径可经目标文件事后改写、evidence 可投毒。
@@ -747,8 +910,8 @@ def run_pull_request_checks(
             is_owner=is_owner,
         )
         registrations_checked = 0
-        for status, paths in _parse_name_status(
-            _run_git(repo_root, ["diff", "--name-status", diff_range, "--", "registrations/"])
+        for status, paths in _git_diff_name_status(
+            repo_root, diff_range, ["registrations/"]
         ):
             rel_path = paths[-1]
             if rel_path == "registrations/README.md" or status[:1] not in ("A", "M"):
@@ -765,9 +928,7 @@ def run_pull_request_checks(
             registrations_checked += 1
 
         # 3. transitions/ 必须严格 append-only
-        trans_entries = _parse_name_status(
-            _run_git(repo_root, ["diff", "--name-status", diff_range, "--", "transitions/"])
-        )
+        trans_entries = _git_diff_name_status(repo_root, diff_range, ["transitions/"])
         added_transitions: list[Path] = []
         for status, paths in trans_entries:
             primary = paths[-1]
@@ -793,8 +954,9 @@ def run_pull_request_checks(
             pr_author=pr_author,
             repo_owner=repo_owner,
         )
+        ev_size_checked = validate_new_evidence_files(repo_root, diff_range)
 
-        # 4. 全量 transition 验签 + 链检查（新文件使用 base 信任根 + 强绑定 pr_author）
+        # 4. 全量 transition 验签 + 链检查（新文件使用 base 信任根 + 强绑定 pr_author + HEAD git blob）
         try:
             trans_summaries = verify_repository(
                 registry_path=base_reg_path,
@@ -803,6 +965,7 @@ def run_pull_request_checks(
                 new_files=added_transitions,
                 pr_author=pr_author,
                 as_of_date=as_of_date,
+                require_git_blob_for_new=True,
             )
         except VerificationError as exc:
             raise GateError(str(exc)) from exc
@@ -819,9 +982,7 @@ def run_pull_request_checks(
             raise GateError(state_msg)
 
         # 6. inbox/ 目录隔离 + append-only + frontmatter 校验
-        inbox_entries = _parse_name_status(
-            _run_git(repo_root, ["diff", "--name-status", diff_range, "--", "inbox/"])
-        )
+        inbox_entries = _git_diff_name_status(repo_root, diff_range, ["inbox/"])
         inbox_checked = 0
         if inbox_entries:
             active_for_author: list[dict[str, Any]] = []
@@ -870,7 +1031,7 @@ def run_pull_request_checks(
         f"trust-root: base={base_target}, pr_author={pr_author}, protected_touched={len(protected_hits)}, whitelist_checked={whitelist_checked}, modes_checked={modes_checked}, registrations_checked={registrations_checked}",
         pause_msg,
         f"transitions: {len(trans_summaries)} verified ({len(added_transitions)} new)",
-        f"evidence: referenced-file append-only checked (owner_exemptions={ev_exempted})",
+        f"evidence: referenced-file append-only checked (owner_exemptions={ev_exempted}, new_checked={ev_size_checked})",
         state_msg,
         f"inbox: {inbox_checked} message(s) validated",
     ]
@@ -880,6 +1041,7 @@ def run_pull_request_checks(
 def run_push_checks(repo_root: Path, as_of_date: date) -> list[str]:
     modes_checked = validate_tree_file_modes(repo_root)
     validate_registry_schema(repo_root / "agents.yaml")
+    join_msg = validate_join_bilingual_status(repo_root)
     try:
         trans_summaries = verify_repository(
             registry_path=repo_root / "agents.yaml",
@@ -899,6 +1061,7 @@ def run_push_checks(repo_root: Path, as_of_date: date) -> list[str]:
     return [
         f"file-modes: {modes_checked} tracked file(s) regular",
         "registry: agents.yaml schema valid",
+        join_msg,
         f"transitions: {len(trans_summaries)} historical record(s) verified",
         state_msg,
     ]

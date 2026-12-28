@@ -15,6 +15,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from canonical import loads_strict_json  # noqa: E402
+
 PROJECTING_VERDICTS = frozenset({"VERIFIED_CHANGE", "VERIFIED_NO_CHANGE"})
 
 
@@ -23,7 +29,13 @@ def _escape_cell(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     else:
         text = str(value)
-    return text.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
 
 
 def load_all_transitions(transitions_dir: Path) -> list[dict[str, Any]]:
@@ -33,7 +45,7 @@ def load_all_transitions(transitions_dir: Path) -> list[dict[str, Any]]:
     for p in sorted(transitions_dir.glob("*.json")):
         if p.name == "_TEMPLATE.json":
             continue
-        records.append(json.loads(p.read_text(encoding="utf-8")))
+        records.append(loads_strict_json(p.read_text(encoding="utf-8")))
     return records
 
 

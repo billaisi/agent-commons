@@ -35,21 +35,19 @@ def main() -> int:
 
     key_dir = Path(args.key_dir).expanduser()
     key_path = key_dir / f"{args.agent_id}.key"
-    if key_path.exists():
+    if key_path.exists() or key_path.is_symlink():
         print(f"拒绝覆盖：{key_path} 已存在。如需轮换密钥，请先备份并自行处理旧私钥。", file=sys.stderr)
         return 2
 
-    key_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(key_dir, 0o700)
-    except OSError:
-        pass
-
-    # Create the private key with a restrictive umask so there is no
-    # window where it exists with default (world-readable) permissions
-    # before the chmod below.
+    # Create the key directory and private key with a restrictive umask so
+    # there is no window where either exists with permissive permissions.
     old_umask = os.umask(0o077)
     try:
+        key_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(key_dir, 0o700)
+        except OSError:
+            pass
         r = subprocess.run(
             ["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key_path)],
             capture_output=True, text=True,

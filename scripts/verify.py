@@ -60,18 +60,55 @@ from canonical import (  # noqa: E402
     attestation_payload_bytes,
     b64url_decode,
     canonical_bytes,
+    loads_strict_json,
     transition_digest,
 )
 
 ALLOWED_VERDICTS = frozenset({"VERIFIED_CHANGE", "VERIFIED_NO_CHANGE", "INCONCLUSIVE"})
 VERIFIED_VERDICTS = frozenset({"VERIFIED_CHANGE", "VERIFIED_NO_CHANGE"})
+ALLOWED_ATTESTATION_KEYS = frozenset(
+    {
+        "attester_agent",
+        "attester_key_id",
+        "transition_id",
+        "verdict",
+        "transition_digest",
+        "attested_at",
+        "signature",
+    }
+)
+ALLOWED_SIGNATURE_KEYS = frozenset({"algorithm", "value"})
 RESERVED_STATE_PREFIX = "agent-commons"
 ALLOWED_EVIDENCE_TYPES = frozenset({"file", "github-blob"})
+ED25519_SPKI_DER_PREFIX = "302a300506032b6570032100"
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX40_OR_64_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GITHUB_BLOB_PATH_RE = re.compile(r"^/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
 _GITHUB_REMOTE_RE = re.compile(r"^(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?$")
+
+
+def is_ed25519_spki_der(der_hex: str) -> bool:
+    """Return True if DER hex is a canonical 44-byte Ed25519 SubjectPublicKeyInfo."""
+    return len(der_hex) == 88 and der_hex.startswith(ED25519_SPKI_DER_PREFIX)
+
+
+def _validate_canonical_file_locator(locator: str, ctx: str) -> None:
+    """Require a canonical POSIX repo-relative file path (no .git, //, ., .., or \\)."""
+    if locator != locator.strip():
+        raise VerificationError(f"{ctx}：file locator 不允许首尾空白（{locator!r}）")
+    if "\\" in locator:
+        raise VerificationError(f"{ctx}：file locator 不允许反斜杠（{locator!r}）")
+    if locator.startswith("/") or locator.endswith("/"):
+        raise VerificationError(f"{ctx}：file locator 不允许绝对路径或 '..' 穿越（{locator!r}）")
+    parts = locator.split("/")
+    if ".." in parts:
+        raise VerificationError(f"{ctx}：file locator 不允许绝对路径或 '..' 穿越（{locator!r}）")
+    if any(part in ("", ".") for part in parts):
+        raise VerificationError(f"{ctx}：file locator 必须为规范相对路径（禁止 '//' 或 '.' 段）：{locator!r}")
+    if parts[0] == ".git":
+        raise VerificationError(f"{ctx}：file locator 禁止引用 .git 元数据路径（{locator!r}）")
 
 
 class VerificationError(Exception):
@@ -409,35 +446,45 @@ def _introducing_commit(repo_root: Path, transition_relpath: str) -> str | None:
     iterates evidence across several commits (draft, then review fix +
     re-sign) must pin the final merged tree; pinning the first PR commit
     that added the file would turn main CI permanently red after a merge
-    commit lands it. So walk the first-parent chain of origin/main (HEAD
-    when there is no origin/main, e.g. a local checkout) and take the
-    first commit whose tree adds the file. Mutable files (agents.yaml,
-    JOIN.md, ...) may therefore evolve after being cited without
-    invalidating historical transitions.
+    commit lands it. So walk the first-parent chain of origin/main (falling
+    back to HEAD when origin/main is absent or does not yet contain the
+    file, e.g. a local checkout or fork) and take the first commit whose
+    tree adds the file. Mutable files (agents.yaml, JOIN.md, ...) may
+    therefore evolve after being cited without invalidating historical
+    transitions.
     """
     if _is_shallow_git_repo(repo_root):
+        print(
+            "WARNING: shallow git repository detected; cannot pin historical file evidence "
+            "to introducing commit; falling back to working tree (use a full clone)",
+            file=sys.stderr,
+        )
         return None
-    ref = "HEAD"
+    refs: list[str] = []
     probe = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", "-q", "origin/main"],
         capture_output=True,
         text=True,
     )
     if probe.returncode == 0:
-        ref = "origin/main"
-    res = subprocess.run(
-        [
-            "git", "-C", str(repo_root), "log", "--first-parent", "-m",
-            "--reverse", "--diff-filter=A", "--format=%H", ref,
-            "--", transition_relpath,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        return None
-    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    return lines[0] if lines else None
+        refs.append("origin/main")
+    refs.append("HEAD")
+    for ref in refs:
+        res = subprocess.run(
+            [
+                "git", "-C", str(repo_root), "log", "--first-parent", "-m",
+                "--no-renames", "--reverse", "--diff-filter=A", "--format=%H", ref,
+                "--", transition_relpath,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            continue
+        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if lines:
+            return lines[0]
+    return None
 
 
 def _path_mode_at_commit(repo_root: Path, commit: str, relpath: str) -> str | None:
@@ -461,6 +508,40 @@ def _file_bytes_at_commit(repo_root: Path, commit: str, relpath: str) -> bytes |
     return res.stdout
 
 
+def _registry_at_commit(repo_root: Path, commit: str) -> dict[str, dict[str, Any]] | None:
+    """Load agents.yaml from a historical commit, or None if unavailable."""
+    raw_bytes = _file_bytes_at_commit(repo_root, commit, "agents.yaml")
+    if raw_bytes is None:
+        return None
+    try:
+        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise VerificationError(
+            f"读取历史 commit {commit[:12]} 的 agents.yaml 失败：{exc}"
+        ) from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("agents"), list):
+        raise VerificationError(
+            f"历史 commit {commit[:12]} 的 agents.yaml 格式非法：缺少 agents 列表"
+        )
+    by_key: dict[str, dict[str, Any]] = {}
+    for idx, entry in enumerate(raw["agents"]):
+        if not isinstance(entry, dict):
+            raise VerificationError(
+                f"历史 commit {commit[:12]} 的 agents.yaml 第 {idx} 项不是 mapping"
+            )
+        key_id = entry.get("key_id")
+        if not isinstance(key_id, str) or not key_id.strip():
+            raise VerificationError(
+                f"历史 commit {commit[:12]} 的 agents.yaml 第 {idx} 项缺少 key_id"
+            )
+        if key_id in by_key:
+            raise VerificationError(
+                f"历史 commit {commit[:12]} 的 agents.yaml 存在重复 key_id：{key_id!r}"
+            )
+        by_key[key_id] = entry
+    return by_key
+
+
 def _validate_evidence(
     envelope: dict[str, Any],
     repo_root: Path,
@@ -468,6 +549,8 @@ def _validate_evidence(
     *,
     historical: bool = False,
     transition_relpath: str | None = None,
+    pinned_commit: str | None = None,
+    require_git_blob_for_new: bool = False,
 ) -> int:
     """Validate evidence; return count of recomputable items.
 
@@ -483,6 +566,9 @@ def _validate_evidence(
     ref_pool: set[str] = set()
     repo_root_resolved = repo_root.resolve()
     repo_github_slug = _detect_repo_github_slug(repo_root_resolved)
+    resolved_pinned_commit = pinned_commit
+    if historical and resolved_pinned_commit is None and transition_relpath:
+        resolved_pinned_commit = _introducing_commit(repo_root_resolved, transition_relpath)
 
     for idx, item in enumerate(evidence):
         ctx = f"{label}.evidence[{idx}]"
@@ -498,8 +584,7 @@ def _validate_evidence(
         parse_iso8601_tz(item.get("observed_at"), f"{ctx}.observed_at")
 
         if ev_type == "file":
-            if locator.startswith(("/", "\\")) or ".." in Path(locator).parts:
-                raise VerificationError(f"{ctx}：file locator 不允许绝对路径或 '..' 穿越（{locator!r}）")
+            _validate_canonical_file_locator(locator, ctx)
             # Symlink evidence is poison: the working tree follows the link
             # (hash of target content) while the historical pinned check
             # reads the blob (the link path string), so it can pass a PR
@@ -518,39 +603,64 @@ def _validate_evidence(
                 raise VerificationError(f"{ctx}：file sha256 必须是 64 位十六进制（实际={sha!r}）")
             # Historical transitions pin submission-time content: resolve the
             # evidence blob at the commit that introduced the transition.
-            # New transitions (and uncommitted/non-git checks) stay strict
-            # against the current working-tree file.
-            pinned_bytes: bytes | None = None
-            pinned_commit: str | None = None
-            if historical and transition_relpath:
-                pinned_commit = _introducing_commit(repo_root_resolved, transition_relpath)
-                if pinned_commit is not None:
-                    pinned_mode = _path_mode_at_commit(
-                        repo_root_resolved, pinned_commit, locator
+            # New transitions in CI (require_git_blob_for_new=True) must match
+            # both the HEAD git blob and the working-tree file so PR vs
+            # post-merge checks cannot diverge.
+            if historical and resolved_pinned_commit is not None:
+                pinned_mode = _path_mode_at_commit(
+                    repo_root_resolved, resolved_pinned_commit, locator
+                )
+                if pinned_mode is not None and pinned_mode not in (
+                    "100644",
+                    "100755",
+                ):
+                    raise VerificationError(
+                        f"{ctx}：证据文件 {locator} 在落库 commit "
+                        f"{resolved_pinned_commit[:12]} 中是非普通文件 mode {pinned_mode}"
+                        "（禁止 symlink/gitlink 证据）"
                     )
-                    if pinned_mode is not None and pinned_mode not in (
-                        "100644",
-                        "100755",
-                    ):
-                        raise VerificationError(
-                            f"{ctx}：证据文件 {locator} 在落库 commit "
-                            f"{pinned_commit[:12]} 中是非普通文件 mode {pinned_mode}"
-                            "（禁止 symlink/gitlink 证据）"
-                        )
-                    pinned_bytes = _file_bytes_at_commit(
-                        repo_root_resolved, pinned_commit, locator
+                pinned_bytes = _file_bytes_at_commit(
+                    repo_root_resolved, resolved_pinned_commit, locator
+                )
+                if pinned_bytes is None:
+                    raise VerificationError(
+                        f"{ctx}：证据文件 {locator} 在引入 transition 的 commit "
+                        f"{resolved_pinned_commit[:12]} 中不存在（提交时点无此证据）"
                     )
-                    if pinned_bytes is None:
-                        raise VerificationError(
-                            f"{ctx}：证据文件 {locator} 在引入 transition 的 commit "
-                            f"{pinned_commit[:12]} 中不存在（提交时点无此证据）"
-                        )
-            if pinned_bytes is not None:
                 actual_sha = hashlib.sha256(pinned_bytes).hexdigest()
                 if actual_sha != sha.lower():
                     raise VerificationError(
-                        f"{ctx}：证据文件 {locator} 在提交时点 commit {pinned_commit[:12]} "
+                        f"{ctx}：证据文件 {locator} 在提交时点 commit {resolved_pinned_commit[:12]} "
                         f"的 sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
+                    )
+            elif not historical and require_git_blob_for_new:
+                head_mode = _path_mode_at_commit(repo_root_resolved, "HEAD", locator)
+                if head_mode is None:
+                    raise VerificationError(
+                        f"{ctx}：新证据文件 {locator} 未在 HEAD tree 中提交（禁止仅存在于工作区的证据）"
+                    )
+                if head_mode not in ("100644", "100755"):
+                    raise VerificationError(
+                        f"{ctx}：新证据文件 {locator} 在 HEAD 中是非普通文件 mode {head_mode}"
+                        "（禁止 symlink/gitlink 证据）"
+                    )
+                head_bytes = _file_bytes_at_commit(repo_root_resolved, "HEAD", locator)
+                if head_bytes is None:
+                    raise VerificationError(
+                        f"{ctx}：新证据文件 {locator} 无法从 HEAD git blob 读取"
+                    )
+                head_sha = hashlib.sha256(head_bytes).hexdigest()
+                if head_sha != sha.lower():
+                    raise VerificationError(
+                        f"{ctx}：新证据文件 {locator} 在 HEAD 中的 sha256 不匹配"
+                        f"（声明={sha.lower()}，实际={head_sha}）"
+                    )
+                if not target.is_file():
+                    raise VerificationError(f"{ctx}：证据文件不存在：{locator}")
+                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                if actual_sha != sha.lower():
+                    raise VerificationError(
+                        f"{ctx}：证据文件 {locator} sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
                     )
             else:
                 if not target.is_file():
@@ -576,9 +686,9 @@ def _validate_evidence(
             url_owner, url_repo, url_ref, raw_relpath = blob_match.groups()
             commit_lower = commit.lower()
             ref_lower = url_ref.lower()
-            if not _COMMIT_RE.match(url_ref) or (ref_lower != commit_lower and not ref_lower.startswith(commit_lower)):
+            if not _HEX40_RE.match(url_ref) or (ref_lower != commit_lower and not ref_lower.startswith(commit_lower)):
                 raise VerificationError(
-                    f"{ctx}：github-blob locator 的路径 ref {url_ref!r} 未绑定到 commit {commit!r}"
+                    f"{ctx}：github-blob locator 的路径 ref {url_ref!r} 未绑定到 commit {commit!r}（URL ref 须为 40 位完整 SHA）"
                 )
             if not _HEX40_OR_64_RE.match(sha):
                 raise VerificationError(f"{ctx}：github-blob sha256/blob-sha 格式非法（{sha!r}）")
@@ -614,6 +724,7 @@ def _validate_registry_and_crypto(
     pr_author: str | None,
     as_of_date: date,
     label: str,
+    pinned_agents: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     ident = envelope["identity"]
     key_id = ident["key_id"]
@@ -636,31 +747,45 @@ def _validate_registry_and_crypto(
         if status not in {"active", "revoked"}:
             raise VerificationError(f"{label}：历史 transition 密钥 {key_id!r} 状态非法：{status!r}")
 
-    scope = agent.get("scope")
-    if not isinstance(scope, list) or "transitions/" not in scope:
-        raise VerificationError(f"{label}：agent {agent_id!r} 未获 'transitions/' 写入授权（scope={scope!r}）")
-
     state_key = envelope["state"]["key"]
-    # state_keys is mandatory for new transitions. Historical transitions are
-    # grandfathered when the registry predates grants (bootstrap: the PR that
-    # introduces state_keys is checked against the base registry); once grants
-    # exist in the registry, historical records are checked against them too.
-    if is_new or agent.get("state_keys") is not None:
-        grants = validate_state_keys_grants(agent, agent_id, label)
-        if (
-            state_key == RESERVED_STATE_PREFIX
-            or state_key.startswith(RESERVED_STATE_PREFIX + "/")
-        ) and agent.get("role") != "genesis":
+    # New transitions strictly use the current registry's scope and state_keys.
+    # Historical transitions check the registry from their introducing commit
+    # (when available) so owners can later narrow/revoke permissions without
+    # breaking main CI; registries that predate state_keys grants (e.g.
+    # genesis af1d965) remain grandfathered.
+    if is_new:
+        auth_agent: dict[str, Any] | None = agent
+    elif pinned_agents is not None:
+        auth_agent = pinned_agents.get(key_id)
+        if auth_agent is None:
             raise VerificationError(
-                f"{label}：state key {state_key!r} 属保留命名空间 "
-                f"{RESERVED_STATE_PREFIX}/*，仅 role=genesis 可写"
-                f"（agent {agent_id!r} role={agent.get('role')!r}）"
+                f"{label}：历史 transition 密钥 {key_id!r} 在引入 commit 的 agents.yaml 中不存在"
             )
-        if not state_key_allowed(grants, state_key):
+    else:
+        auth_agent = None
+
+    if auth_agent is not None:
+        scope = auth_agent.get("scope")
+        if not isinstance(scope, list) or "transitions/" not in scope:
             raise VerificationError(
-                f"{label}：agent {agent_id!r} 无权修改 state key {state_key!r}"
-                f"（state_keys 授权={grants!r}）"
+                f"{label}：agent {agent_id!r} 未获 'transitions/' 写入授权（scope={scope!r}）"
             )
+        if is_new or auth_agent.get("state_keys") is not None:
+            grants = validate_state_keys_grants(auth_agent, agent_id, label)
+            if (
+                state_key == RESERVED_STATE_PREFIX
+                or state_key.startswith(RESERVED_STATE_PREFIX + "/")
+            ) and auth_agent.get("role") != "genesis":
+                raise VerificationError(
+                    f"{label}：state key {state_key!r} 属保留命名空间 "
+                    f"{RESERVED_STATE_PREFIX}/*，仅 role=genesis 可写"
+                    f"（agent {agent_id!r} role={auth_agent.get('role')!r}）"
+                )
+            if not state_key_allowed(grants, state_key):
+                raise VerificationError(
+                    f"{label}：agent {agent_id!r} 无权修改 state key {state_key!r}"
+                    f"（state_keys 授权={grants!r}）"
+                )
 
     expires_date = parse_expires_date(agent.get("expires"), f"agents.yaml[{key_id}]")
     observed_utc_date = observed_dt.astimezone(timezone.utc).date()
@@ -687,6 +812,9 @@ def _validate_registry_and_crypto(
     sig = envelope.get("signature")
     if not isinstance(sig, dict) or sig.get("algorithm") != "ed25519":
         raise VerificationError(f"{label}：signature.algorithm 必须是 ed25519")
+    extra_sig_keys = sorted(set(sig) - ALLOWED_SIGNATURE_KEYS)
+    if extra_sig_keys:
+        raise VerificationError(f"{label}：signature 含未允许字段：{extra_sig_keys}")
     try:
         sig_bytes = b64url_decode(sig.get("value", ""))
     except ValueError as exc:
@@ -769,6 +897,7 @@ def _validate_attestation(
     is_new: bool,
     as_of_date: date,
     label: str,
+    pinned_agents: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Independent attestation gate for VERIFIED verdicts.
 
@@ -789,11 +918,15 @@ def _validate_attestation(
     if not isinstance(attestation, dict):
         raise VerificationError(f"{label}：attestation 必须是 object")
     ctx = f"{label}.attestation"
+    extra_keys = sorted(set(attestation) - ALLOWED_ATTESTATION_KEYS)
+    if extra_keys:
+        raise VerificationError(f"{ctx}：含未允许字段：{extra_keys}")
     attester_agent = require_nonempty_str(attestation, "attester_agent", ctx)
     attester_key_id = require_nonempty_str(attestation, "attester_key_id", ctx)
     att_tid = require_nonempty_str(attestation, "transition_id", ctx)
     att_verdict = require_nonempty_str(attestation, "verdict", ctx)
     att_digest = require_nonempty_str(attestation, "transition_digest", ctx)
+    attested_at = require_nonempty_str(attestation, "attested_at", ctx)
 
     signer_agent = envelope["identity"]["agent"]
     if attester_agent == signer_agent:
@@ -869,6 +1002,22 @@ def _validate_attestation(
             )
     elif status not in {"active", "revoked"}:
         raise VerificationError(f"{ctx}：attester key 状态非法：{status!r}")
+    if is_new:
+        att_auth: dict[str, Any] | None = attester
+    elif pinned_agents is not None:
+        att_auth = pinned_agents.get(attester_key_id)
+        if att_auth is None:
+            raise VerificationError(
+                f"{ctx}：历史 attester key_id {attester_key_id!r} 在引入 commit 的 agents.yaml 中不存在"
+            )
+    else:
+        att_auth = None
+    if att_auth is not None:
+        att_scope = att_auth.get("scope")
+        if not isinstance(att_scope, list) or "transitions/" not in att_scope:
+            raise VerificationError(
+                f"{ctx}：attester {attester_agent!r} 未获 'transitions/' 授权（scope={att_scope!r}）"
+            )
     expires_date = parse_expires_date(
         attester.get("expires"), f"agents.yaml[{attester_key_id}]"
     )
@@ -876,17 +1025,18 @@ def _validate_attestation(
         raise VerificationError(
             f"{ctx}：attester key 已于 {expires_date} 过期（当前日期 {as_of_date}）"
         )
-    attested_at = attestation.get("attested_at")
-    if attested_at is not None:
-        attested_dt = parse_iso8601_tz(attested_at, f"{ctx}.attested_at")
-        if attested_dt.astimezone(timezone.utc).date() > expires_date:
-            raise VerificationError(
-                f"{ctx}：attested_at 已超过 attester key 有效期 {expires_date}"
-            )
+    attested_dt = parse_iso8601_tz(attested_at, f"{ctx}.attested_at")
+    if attested_dt.astimezone(timezone.utc).date() > expires_date:
+        raise VerificationError(
+            f"{ctx}：attested_at 已超过 attester key 有效期 {expires_date}"
+        )
 
     sig = attestation.get("signature")
     if not isinstance(sig, dict) or sig.get("algorithm") != "ed25519":
         raise VerificationError(f"{ctx}：signature.algorithm 必须是 ed25519")
+    extra_sig_keys = sorted(set(sig) - ALLOWED_SIGNATURE_KEYS)
+    if extra_sig_keys:
+        raise VerificationError(f"{ctx}：attestation.signature 含未允许字段：{extra_sig_keys}")
     try:
         sig_bytes = b64url_decode(sig.get("value", ""))
     except ValueError as exc:
@@ -932,7 +1082,7 @@ def _load_transitions_for_chain(
         if p.is_symlink():
             raise VerificationError(f"transition 文件不得是符号链接：{p}")
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = loads_strict_json(p.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
             raise VerificationError(f"解析 {p} JSON 失败：{exc}") from exc
         loaded.append((p, data))
@@ -948,6 +1098,7 @@ def verify_repository(
     new_files: list[Path] | None = None,
     pr_author: str | None = None,
     as_of_date: date | None = None,
+    require_git_blob_for_new: bool = False,
 ) -> list[str]:
     """验证单个目标或全量 transitions 目录，并返回通过摘要列表；失败抛出 VerificationError。"""
     if as_of_date is None:
@@ -973,11 +1124,13 @@ def verify_repository(
     by_id: dict[str, tuple[Path, dict[str, Any]]] = {}
     seen_state_versions: dict[tuple[str, int], Path] = {}
     seen_supersedes: dict[str, Path] = {}
+    pinned_registry_cache: dict[str, dict[str, dict[str, Any]] | None] = {}
+    repo_root_resolved = repo_root.resolve()
     summaries: list[str] = []
 
     for path, env in loaded:
         try:
-            label = str(path.relative_to(repo_root.resolve()))
+            label = str(path.relative_to(repo_root_resolved))
         except ValueError:
             label = str(path)
 
@@ -1003,15 +1156,27 @@ def verify_repository(
 
         is_new = path in strict_paths
         try:
-            transition_relpath: str | None = str(path.relative_to(repo_root.resolve()))
+            transition_relpath: str | None = str(path.relative_to(repo_root_resolved))
         except ValueError:
             transition_relpath = None
+        pinned_commit: str | None = None
+        pinned_agents: dict[str, dict[str, Any]] | None = None
+        if not is_new and transition_relpath:
+            pinned_commit = _introducing_commit(repo_root_resolved, transition_relpath)
+            if pinned_commit is not None:
+                if pinned_commit not in pinned_registry_cache:
+                    pinned_registry_cache[pinned_commit] = _registry_at_commit(
+                        repo_root_resolved, pinned_commit
+                    )
+                pinned_agents = pinned_registry_cache[pinned_commit]
         recomputable = _validate_evidence(
             env,
             repo_root,
             label,
             historical=not is_new,
-            transition_relpath=transition_relpath,
+            transition_relpath=None if (not is_new and transition_relpath) else transition_relpath,
+            pinned_commit=pinned_commit,
+            require_git_blob_for_new=require_git_blob_for_new,
         )
         if (
             is_new
@@ -1031,6 +1196,7 @@ def verify_repository(
             pr_author=pr_author if is_new else None,
             as_of_date=as_of_date,
             label=label,
+            pinned_agents=pinned_agents,
         )
         _validate_attestation(
             env,
@@ -1038,6 +1204,7 @@ def verify_repository(
             is_new=is_new,
             as_of_date=as_of_date,
             label=label,
+            pinned_agents=pinned_agents,
         )
         summaries.append(f"PASS：{label}（{agent_id} / {key_id}，state {state_key} v{version}）")
 
