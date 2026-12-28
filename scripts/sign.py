@@ -41,6 +41,7 @@ from canonical import (  # noqa: E402
     attestation_payload_bytes,
     b64url_encode,
     canonical_bytes,
+    loads_strict_json,
     transition_digest,
 )
 
@@ -90,7 +91,7 @@ def main() -> int:
 
     path = Path(args.infile)
     try:
-        envelope = json.loads(path.read_text(encoding="utf-8"))
+        envelope = loads_strict_json(path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         print(f"输入 envelope 读取失败：{exc}", file=sys.stderr)
         return 2

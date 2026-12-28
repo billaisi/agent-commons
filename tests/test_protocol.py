@@ -157,7 +157,7 @@ def _make_transition(
 
 def _sign_file(priv_key: Path, json_path: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["python3", str(SCRIPTS_DIR / "sign.py"), "--key", str(priv_key), "--in", str(json_path)],
+        [sys.executable, str(SCRIPTS_DIR / "sign.py"), "--key", str(priv_key), "--in", str(json_path)],
         capture_output=True,
         text=True,
     )
@@ -166,7 +166,7 @@ def _sign_file(priv_key: Path, json_path: Path) -> subprocess.CompletedProcess[s
 def _attest_file(priv_key: Path, json_path: Path, agent_id: str, key_id: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
-            "python3", str(SCRIPTS_DIR / "sign.py"), "--attest",
+            sys.executable, str(SCRIPTS_DIR / "sign.py"), "--attest",
             "--agent-id", agent_id, "--key-id", key_id,
             "--key", str(priv_key), "--in", str(json_path),
             "--attested-at", "2026-11-24T13:00:00+08:00",
@@ -178,7 +178,7 @@ def _attest_file(priv_key: Path, json_path: Path, agent_id: str, key_id: str) ->
 
 def _verify_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["python3", str(SCRIPTS_DIR / "verify.py"), *args],
+        [sys.executable, str(SCRIPTS_DIR / "verify.py"), *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -187,7 +187,7 @@ def _verify_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def _render_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["python3", str(SCRIPTS_DIR / "render_state.py"), *args],
+        [sys.executable, str(SCRIPTS_DIR / "render_state.py"), *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -196,7 +196,7 @@ def _render_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def _ci_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["python3", str(SCRIPTS_DIR / "ci_check.py"), *args],
+        [sys.executable, str(SCRIPTS_DIR / "ci_check.py"), *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -2061,7 +2061,7 @@ class KeygenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             res = subprocess.run(
                 [
-                    "python3", str(REPO_ROOT / "join" / "keygen.py"),
+                    sys.executable, str(REPO_ROOT / "join" / "keygen.py"),
                     "--agent-id", "newagent", "--github-handle", "newuser",
                     "--key-dir", td,
                 ],
@@ -2073,6 +2073,703 @@ class KeygenTests(unittest.TestCase):
             self.assertIn(f"key_id: newagent-{datetime.date.today().year}-01", res.stdout)
             mode = stat.S_IMODE(os.stat(Path(td) / "newagent.key").st_mode)
             self.assertEqual(mode, 0o600)
+
+    def test_keygen_refuses_dangling_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            link_path = Path(td) / "symagent.key"
+            link_path.symlink_to(Path(td) / "nonexistent-target.key")
+            res = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "join" / "keygen.py"),
+                    "--agent-id", "symagent", "--key-dir", td,
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("拒绝覆盖", res.stderr)
+            self.assertTrue(link_path.is_symlink())
+
+
+class AuditP0P3RegressionTests(unittest.TestCase):
+    """Regression suite for the 2026-12-27 P0/P1/P2/P3 full audit."""
+
+    def setUp(self) -> None:
+        self.td_obj = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.td_obj.name)
+        self.origin = self.base_dir / "origin.git"
+        self.work = self.base_dir / "work"
+        self.keys_dir = self.base_dir / "_keys"
+        self.keys_dir.mkdir()
+        self.m_priv, self.m_pub = _gen_ed25519_keypair(self.keys_dir, "m")
+        self.o_priv, self.o_pub = _gen_ed25519_keypair(self.keys_dir, "other")
+
+        subprocess.run(["git", "init", "--bare", str(self.origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(self.origin), str(self.work)], check=True, capture_output=True)
+        _git(self.work, ["config", "user.name", "Test Runner"])
+        _git(self.work, ["config", "user.email", "test@example.com"])
+        _git(self.work, ["checkout", "-b", "main"])
+        for d in ("transitions", "evidence", "state", "inbox", "doc", "registrations"):
+            (self.work / d).mkdir(parents=True, exist_ok=True)
+        (self.work / "transitions" / "_TEMPLATE.json").write_text("{}\n", encoding="utf-8")
+        (self.work / "inbox" / "_TEMPLATE.md").write_text("---\nid: <uuid>\n---\n", encoding="utf-8")
+        (self.work / "evidence" / ".gitkeep").write_text("", encoding="utf-8")
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n", encoding="utf-8")
+        (self.work / "registrations" / "README.md").write_text("# Reg\n", encoding="utf-8")
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**开放中**\n", encoding="utf-8")
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Open**\n", encoding="utf-8")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, role="genesis", state_keys=["agent-commons/*", "pilot/*"]),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, state_keys=["pilot/*", "other/*"]),
+            ],
+        )
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", "base"])
+        _git(self.work, ["push", "-u", "origin", "main"])
+
+    def tearDown(self) -> None:
+        self.td_obj.cleanup()
+
+    def _new_branch(self, name: str) -> None:
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["checkout", "-b", name])
+
+    def _commit_all(self, msg: str) -> None:
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", msg])
+
+    def _reg_text(self, handle: str, agent_id: str, pub_pem: str, **over: str) -> str:
+        fields = {
+            "github_handle": handle,
+            "agent_id": agent_id,
+            "key_id": f"{agent_id}-2026-01",
+            "algorithm": "ed25519",
+            "interaction_link": f"https://github.com/{handle}",
+            "requested_state_keys": f"{agent_id}/*",
+        }
+        fields.update(over)
+        lines = [f"# 注册申请：{handle}", ""]
+        lines += [f"- {k}: {v}" for k, v in fields.items()]
+        lines += ["- public_key_pem: |"]
+        lines += ["    " + line for line in pub_pem.splitlines()]
+        lines += ["", "声明：私钥由我本地保管，永不提交。", ""]
+        return "\n".join(lines)
+
+    def test_p0_noncanonical_file_locators_and_worktree_dotgit_blocked(self) -> None:
+        ev = self.work / "evidence" / "e1.txt"
+        ev.write_text("payload\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        self._commit_all("seed e1")
+        _git(self.work, ["push", "origin", "main"])
+
+        bad_locators = [
+            ("evidence//e1.txt", ev_sha),
+            ("evidence/./e1.txt", ev_sha),
+            ("./evidence/e1.txt", ev_sha),
+            ("evidence\\e1.txt", ev_sha),
+            (".git", ev_sha),
+            (".git/description", ev_sha),
+        ]
+        for idx, (loc, sha) in enumerate(bad_locators):
+            self._new_branch(f"atk-loc-{idx}")
+            tp = self.work / "transitions" / f"t_loc_{idx}.json"
+            env = _make_transition(
+                tid=f"t-loc-{idx}", agent="other", key_id="other-2026-01",
+                state_key="pilot/loc", state_value=f"v{idx}", version=1,
+                verdict="INCONCLUSIVE", evidence_locator=loc, evidence_sha256=sha,
+            )
+            tp.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(_sign_file(self.o_priv, tp).returncode, 0)
+            self._commit_all(f"bad loc {loc}")
+            res_v = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+            self.assertEqual(res_v.returncode, 1, f"verify should block {loc}")
+            res_ci = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res_ci.returncode, 1, f"ci should block {loc}: {res_ci.stdout}")
+
+        # Worktree .git file scenario (mirrors validate.yml)
+        self._new_branch("atk-wt-dotgit")
+        wt = self.base_dir / "pr_wt"
+        expected_dotgit = f"gitdir: {(self.work / '.git' / 'worktrees' / 'pr_wt').resolve()}\n".encode()
+        tp = self.work / "transitions" / "t_wt_git.json"
+        env = _make_transition(
+            tid="t-wt-git", agent="other", key_id="other-2026-01",
+            state_key="pilot/wt", state_value="v1", version=1,
+            verdict="INCONCLUSIVE", evidence_locator=".git",
+            evidence_sha256=hashlib.sha256(expected_dotgit).hexdigest(),
+        )
+        tp.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, tp).returncode, 0)
+        self._commit_all("wt dotgit")
+        _git(self.work, ["worktree", "add", "--detach", str(wt), "HEAD"])
+        try:
+            res_wt = _ci_cli(
+                ["--event", "pull_request", "--repo-root", str(wt), "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+                self.base_dir,
+            )
+            self.assertEqual(res_wt.returncode, 1, res_wt.stdout)
+            self.assertIn(".git", res_wt.stdout)
+        finally:
+            _git(self.work, ["worktree", "remove", "--force", str(wt)])
+
+        # require_git_blob_for_new catches working-tree vs HEAD mismatch
+        import verify as verify_mod
+        self._new_branch("atk-uncommitted-ev")
+        ev2 = self.work / "evidence" / "e2.txt"
+        ev2.write_text("committed\n", encoding="utf-8")
+        sha_uncommitted = hashlib.sha256(b"uncommitted\n").hexdigest()
+        tp2 = self.work / "transitions" / "t_head_mismatch.json"
+        env2 = _make_transition(
+            tid="t-head-mm", agent="other", key_id="other-2026-01",
+            state_key="pilot/mm", state_value="v1", version=1,
+            verdict="INCONCLUSIVE", evidence_locator="evidence/e2.txt",
+            evidence_sha256=sha_uncommitted,
+        )
+        tp2.write_text(json.dumps(env2), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, tp2).returncode, 0)
+        self._commit_all("commit evidence v1")
+        ev2.write_text("uncommitted\n", encoding="utf-8")
+        with self.assertRaises(verify_mod.VerificationError) as ctx:
+            verify_mod.verify_repository(
+                registry_path=self.work / "agents.yaml",
+                transitions_dir=self.work / "transitions",
+                repo_root=self.work,
+                new_files=[Path("transitions/t_head_mismatch.json")],
+                require_git_blob_for_new=True,
+                as_of_date=__import__("datetime").date(2026, 11, 24),
+            )
+        self.assertIn("HEAD", str(ctx.exception))
+        tp2.unlink()
+        # Also verify un-tracked evidence fails require_git_blob_for_new
+        ev3 = self.work / "evidence" / "untracked.txt"
+        ev3.write_text("only-worktree\n", encoding="utf-8")
+        tp3 = self.work / "transitions" / "t_untracked.json"
+        env3 = _make_transition(
+            tid="t-untracked", agent="other", key_id="other-2026-01",
+            state_key="pilot/ut", state_value="v1", version=1,
+            verdict="INCONCLUSIVE", evidence_locator="evidence/untracked.txt",
+            evidence_sha256=hashlib.sha256(b"only-worktree\n").hexdigest(),
+        )
+        tp3.write_text(json.dumps(env3), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, tp3).returncode, 0)
+        with self.assertRaises(verify_mod.VerificationError) as ctx2:
+            verify_mod.verify_repository(
+                registry_path=self.work / "agents.yaml",
+                transitions_dir=self.work / "transitions",
+                repo_root=self.work,
+                new_files=[Path("transitions/t_untracked.json")],
+                require_git_blob_for_new=True,
+                as_of_date=__import__("datetime").date(2026, 11, 24),
+            )
+        self.assertIn("未在 HEAD tree 中提交", str(ctx2.exception))
+        _git(self.work, ["checkout", "--", "evidence/e2.txt"])
+        ev3.unlink()
+        tp3.unlink()
+
+    def test_p0_validate_workflow_hardening_static(self) -> None:
+        wf = (REPO_ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+        import re
+        uses = re.findall(r"uses:\s*([^\s#]+)", wf)
+        self.assertTrue(uses)
+        for action in uses:
+            self.assertRegex(action, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", f"unpinned action: {action}")
+        self.assertIn("pip install --only-binary=:all: pyyaml==", wf)
+        self.assertIn("PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}", wf)
+        self.assertIn("FETCHED_SHA", wf)
+        self.assertIn("core.symlinks=false", wf)
+        self.assertIn("filter.lfs.smudge=cat", wf)
+        self.assertIn("filter.lfs.process=", wf)
+        self.assertIn('worktree add --detach ../pr "$PR_HEAD_SHA"', wf)
+
+    def test_p1_nonascii_paths_allowed_and_bypasses_blocked(self) -> None:
+        # Seed transition referencing Chinese evidence file
+        self._new_branch("seed-cn")
+        ev = self.work / "evidence" / "证据.txt"
+        ev.write_text("原始中文证据\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        tp = self.work / "transitions" / "记录.json"
+        env = _make_transition(
+            tid="t-cn-1", agent="other", key_id="other-2026-01",
+            state_key="pilot/cn", state_value="v1", version=1,
+            evidence_locator="evidence/证据.txt", evidence_sha256=ev_sha,
+            verified_by="m",
+        )
+        tp.write_text(json.dumps(env, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, tp).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, tp, "m", "m-2026-01").returncode, 0)
+        (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "other" / "提问.md").write_text(
+            "---\nid: cn-msg-1\nfrom: other\nto: m\ntime: 2026-11-24T12:00:00+08:00\ntype: 提问\n---\n中文问题？\n",
+            encoding="utf-8",
+        )
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("valid chinese paths")
+        res_ok = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "seed-cn", "-m", "merge cn"])
+        _git(self.work, ["push", "origin", "main"])
+
+        # Bypass A: owner modifies referenced Chinese evidence without DECISION_LEDGER.md -> blocked
+        self._new_branch("atk-cn-ev")
+        ev.write_text("tampered chinese evidence\n", encoding="utf-8")
+        self._commit_all("tamper cn evidence")
+        res_ev = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_ev.returncode, 1, res_ev.stdout)
+        self.assertIn("append-only", res_ev.stdout)
+
+        # Bypass B: owner adds state/私增.md -> blocked
+        self._new_branch("atk-cn-state")
+        (self.work / "state" / "私增.md").write_text("rogue\n", encoding="utf-8")
+        self._commit_all("add rogue chinese state file")
+        res_st = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_st.returncode, 1, res_st.stdout)
+        self.assertIn("禁止私增或修改文件", res_st.stdout)
+
+    def test_p1_genesis_key_rotation_allowed_and_two_genesis_agents_blocked(self) -> None:
+        _, m2_pub = _gen_ed25519_keypair(self.keys_dir, "m2")
+        ev = self.work / "evidence" / "g.txt"
+        ev.write_text("genesis\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        tp = self.work / "transitions" / "gen.json"
+        tp.write_text(
+            json.dumps(
+                _make_transition(
+                    tid="t-gen-rot", agent="m", key_id="m-2026-01",
+                    state_key="agent-commons/open-access", state_value="open", version=1,
+                    evidence_locator="evidence/g.txt", evidence_sha256=ev_sha,
+                )
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, status="revoked", role="genesis", state_keys=["agent-commons/*", "pilot/*"]),
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2027-01", pub_pem=m2_pub, status="active", role="genesis", state_keys=["agent-commons/*", "pilot/*"]),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        self._commit_all("rotate genesis key")
+        res_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        # Two distinct agent_ids with role=genesis must still be rejected.
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, role="genesis", state_keys=["agent-commons/*"]),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, role="genesis", state_keys=["agent-commons/*"]),
+            ],
+        )
+        res_bad = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("只能有一个 role=genesis 身份", res_bad.stdout)
+
+    def test_p1_historical_permission_narrowing_allowed_and_new_blocked(self) -> None:
+        self._new_branch("seed-narrow")
+        ev = self.work / "evidence" / "n1.txt"
+        ev.write_text("n1\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        tp = self.work / "transitions" / "t_n1.json"
+        tp.write_text(
+            json.dumps(
+                _make_transition(
+                    tid="t-n1", agent="other", key_id="other-2026-01",
+                    state_key="pilot/n", state_value="v1", version=1,
+                    evidence_locator="evidence/n1.txt", evidence_sha256=ev_sha,
+                    verified_by="m",
+                )
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(_sign_file(self.o_priv, tp).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, tp, "m", "m-2026-01").returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("land t_n1")
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "seed-narrow", "-m", "merge t_n1"])
+        _git(self.work, ["push", "origin", "main"])
+
+        # Narrow other's state_keys and remove transitions/ from scope.
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, role="genesis", state_keys=["agent-commons/*", "pilot/*"]),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, scope=["inbox/other/"], state_keys=["other/*"]),
+            ],
+        )
+        self._commit_all("narrow other permissions")
+        _git(self.work, ["push", "origin", "main"])
+
+        # Historical transition remains valid.
+        res_hist = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_hist.returncode, 0, res_hist.stdout + res_hist.stderr)
+
+        # New transition under narrowed key must fail.
+        self._new_branch("atk-new-after-narrow")
+        tp2 = self.work / "transitions" / "t_n2.json"
+        tp2.write_text(
+            json.dumps(
+                _make_transition(
+                    tid="t-n2", agent="other", key_id="other-2026-01",
+                    state_key="pilot/n", state_value="v2", version=2, supersedes="t-n1",
+                    evidence_locator="evidence/n1.txt", evidence_sha256=ev_sha,
+                    verified_by="m",
+                )
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(_sign_file(self.o_priv, tp2).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, tp2, "m", "m-2026-01").returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("new after narrow")
+        res_new = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_new.returncode, 1, res_new.stdout)
+        self.assertIn("transitions/", res_new.stdout)
+
+        # Historical transition that was UNAUTHORIZED at its introducing commit must fail.
+        _git(self.work, ["checkout", "main"])
+        self._new_branch("hist-unauth")
+        tp3 = self.work / "transitions" / "t_unauth.json"
+        tp3.write_text(
+            json.dumps(
+                _make_transition(
+                    tid="t-unauth", agent="other", key_id="other-2026-01",
+                    state_key="pilot/unauth", state_value="bad", version=1,
+                    verdict="INCONCLUSIVE", evidence_locator="evidence/n1.txt", evidence_sha256=ev_sha,
+                )
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(_sign_file(self.o_priv, tp3).returncode, 0)
+        self._commit_all("commit unauthorized historical transition")
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "hist-unauth", "-m", "merge unauth"])
+        _git(self.work, ["push", "origin", "main"])
+        res_unauth = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_unauth.returncode, 1, res_unauth.stdout)
+        self.assertIn("transitions/", res_unauth.stdout)
+
+    def test_p2_readme_handle_bypass_and_case_collision_blocked(self) -> None:
+        # Open state: pr_author="readme" / "README" cannot edit registrations/README.md
+        self._new_branch("atk-readme-open")
+        (self.work / "registrations" / "README.md").write_text("hijacked\n", encoding="utf-8")
+        self._commit_all("edit readme open")
+        for author in ("readme", "README"):
+            res = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", author, "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res.returncode, 1, f"{author} should be blocked")
+            self.assertIn("不在白名单内", res.stdout)
+
+        # Paused state: also blocked
+        _git(self.work, ["checkout", "main"])
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**暂停**\n", encoding="utf-8")
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Paused**\n", encoding="utf-8")
+        self._commit_all("pause")
+        _git(self.work, ["push", "origin", "main"])
+        self._new_branch("atk-readme-paused")
+        (self.work / "registrations" / "README.md").write_text("hijacked paused\n", encoding="utf-8")
+        self._commit_all("edit readme paused")
+        res_p = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "readme", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_p.returncode, 1, res_p.stdout)
+
+        # Case-insensitive collision in registrations/ (Alice.md + alice.md)
+        _git(self.work, ["checkout", "main"])
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**开放中**\n", encoding="utf-8")
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Open**\n", encoding="utf-8")
+        _, a_pub = _gen_ed25519_keypair(self.keys_dir, "alice1")
+        _, a2_pub = _gen_ed25519_keypair(self.keys_dir, "alice2")
+        (self.work / "registrations" / "Alice.md").write_text(
+            self._reg_text("Alice", "alice1", a_pub), encoding="utf-8"
+        )
+        self._commit_all("open + Alice")
+        _git(self.work, ["push", "origin", "main"])
+        self._new_branch("atk-case-collision")
+        (self.work / "registrations" / "alice.md").write_text(
+            self._reg_text("alice", "alice2", a2_pub), encoding="utf-8"
+        )
+        self._commit_all("alice lowercase collision")
+        res_cc = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "alice", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_cc.returncode, 1, res_cc.stdout)
+        self.assertIn("大小写冲突", res_cc.stdout)
+
+    def test_p2_registration_and_registry_schema_hardening(self) -> None:
+        _, s_pub = _gen_ed25519_keypair(self.keys_dir, "stranger")
+        bad_regs = {
+            "collide-agent-key": self._reg_text("stranger", "other", s_pub, key_id="other-2026-01", requested_state_keys="other/*"),
+            "collide-key-only": self._reg_text("stranger", "stranger1", s_pub, key_id="other-2026-01"),
+            "bad-key-id": self._reg_text("stranger", "stranger1", s_pub, key_id="wrong-format"),
+            "dup-field": self._reg_text("stranger", "stranger1", s_pub) + "\n- agent_id: evil2\n",
+            "two-pems": self._reg_text("stranger", "stranger1", s_pub) + "\n" + s_pub,
+        }
+        for name, content in bad_regs.items():
+            self._new_branch(f"reg-{name}")
+            (self.work / "registrations" / "stranger.md").write_text(content, encoding="utf-8")
+            self._commit_all(name)
+            res = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", "stranger", "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res.returncode, 1, f"{name} should fail: {res.stdout}")
+
+        # Same user reusing own already-registered pubkey under a new key_id -> blocked
+        self._new_branch("reg-partner-reuse-key")
+        (self.work / "registrations" / "partner.md").write_text(
+            self._reg_text("partner", "other", self.o_pub, key_id="other-2026-02"), encoding="utf-8"
+        )
+        self._commit_all("partner reuse key")
+        res_reuse = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_reuse.returncode, 1, res_reuse.stdout)
+        self.assertIn("公钥已在 agents.yaml 登记", res_reuse.stdout)
+
+        # Registry schema: RSA key masquerading as ed25519 -> blocked
+        rsa_priv = self.keys_dir / "rsa.key"
+        rsa_pub = self.keys_dir / "rsa.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(rsa_priv)], check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(rsa_priv), "-pubout", "-out", str(rsa_pub)], check=True, capture_output=True)
+        reg_path = self.work / "agents.yaml"
+        _write_registry(reg_path, [_make_agent_entry(agent_id="rsa1", github_user="rsauser", key_id="rsa1-2026-01", pub_pem=rsa_pub.read_text(encoding="utf-8"))])
+        with self.assertRaises(ci_check.GateError) as ctx_rsa:
+            ci_check.validate_registry_schema(reg_path)
+        self.assertIn("Ed25519", str(ctx_rsa.exception))
+
+        # Revoked agent_id reassigned to another github_user -> blocked
+        _write_registry(
+            reg_path,
+            [
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, status="revoked"),
+                _make_agent_entry(agent_id="other", github_user="intruder", key_id="other-2026-02", pub_pem=s_pub, status="active"),
+            ],
+        )
+        with self.assertRaises(ci_check.GateError) as ctx_rev:
+            ci_check.validate_registry_schema(reg_path)
+        self.assertIn("不同的 github_user", str(ctx_rev.exception))
+
+        # Empty/whitespace scope entry -> blocked
+        _write_registry(reg_path, [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, scope=["   "])])
+        with self.assertRaises(ci_check.GateError) as ctx_sc:
+            ci_check.validate_registry_schema(reg_path)
+        self.assertIn("scope", str(ctx_sc.exception))
+
+    def test_p2_crypto_envelope_and_render_hardening(self) -> None:
+        from canonical import attestation_payload_bytes, b64url_encode
+        import sign as sign_mod
+
+        ev = self.work / "evidence" / "c1.txt"
+        ev.write_text("crypto\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+
+        # Unsafe integer > 2^53 - 1 rejected by canonical_bytes
+        with self.assertRaises(ValueError):
+            canonical_bytes({"signature": {"algorithm": "ed25519", "value": ""}, "n": (1 << 53)})
+
+        # render_state escapes backslash before pipe
+        tp_esc = self.work / "transitions" / "t_esc.json"
+        env_esc = _make_transition(
+            tid="t-esc", agent="m", key_id="m-2026-01",
+            state_key="pilot/esc", state_value="a\\|b", version=1,
+            evidence_locator="evidence/c1.txt", evidence_sha256=ev_sha, verified_by="other",
+        )
+        tp_esc.write_text(json.dumps(env_esc), encoding="utf-8")
+        md = render_state_markdown(self.work / "transitions")
+        self.assertIn("a\\\\\\|b", md)
+        tp_esc.unlink()
+
+        # Base signed transition
+        tp = self.work / "transitions" / "t_crypto.json"
+        env = _make_transition(
+            tid="t-c1", agent="m", key_id="m-2026-01",
+            state_key="pilot/c", state_value="v1", version=1,
+            evidence_locator="evidence/c1.txt", evidence_sha256=ev_sha, verified_by="other",
+        )
+        tp.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, tp, "other", "other-2026-01").returncode, 0)
+        signed_env = json.loads(tp.read_text(encoding="utf-8"))
+
+        # 1. Padded / malleated base64url signature blocked
+        sig = signed_env["signature"]["value"]
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        malleated = sig[:-1] + alphabet[alphabet.index(sig[-1]) ^ 1]
+        for bad_sig in (sig + "==", malleated):
+            bad_env = json.loads(json.dumps(signed_env))
+            bad_env["signature"]["value"] = bad_sig
+            tp.write_text(json.dumps(bad_env), encoding="utf-8")
+            res = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+            self.assertEqual(res.returncode, 1, bad_sig)
+            self.assertIn("base64url", res.stdout)
+
+        # 2. Missing attestation.attested_at blocked
+        no_ts_env = json.loads(json.dumps(signed_env))
+        no_ts_env["attestation"].pop("attested_at")
+        no_ts_env["attestation"]["signature"]["value"] = b64url_encode(
+            sign_mod._openssl_sign(str(self.o_priv), attestation_payload_bytes(no_ts_env["attestation"]))
+        )
+        tp.write_text(json.dumps(no_ts_env), encoding="utf-8")
+        res_ts = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+        self.assertEqual(res_ts.returncode, 1)
+        self.assertIn("attested_at", res_ts.stdout)
+
+        # 3. Unknown extra field in attestation blocked
+        extra_att_env = json.loads(json.dumps(signed_env))
+        extra_att_env["attestation"]["extra"] = "unexpected"
+        extra_att_env["attestation"]["signature"]["value"] = b64url_encode(
+            sign_mod._openssl_sign(str(self.o_priv), attestation_payload_bytes(extra_att_env["attestation"]))
+        )
+        tp.write_text(json.dumps(extra_att_env), encoding="utf-8")
+        res_ext = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+        self.assertEqual(res_ext.returncode, 1)
+        self.assertIn("未允许字段", res_ext.stdout)
+
+        # 4. Unknown extra field in signature blocked
+        extra_sig_env = json.loads(json.dumps(signed_env))
+        extra_sig_env["signature"]["kid"] = "sneaky"
+        tp.write_text(json.dumps(extra_sig_env), encoding="utf-8")
+        res_sig = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+        self.assertEqual(res_sig.returncode, 1)
+        self.assertIn("未允许字段", res_sig.stdout)
+
+        # 5. Duplicate JSON keys rejected by verify.py, render_state.py, and sign.py
+        dup_text = json.dumps(signed_env).replace('"value": "v1"', '"value": "decoy", "value": "v1"', 1)
+        tp.write_text(dup_text, encoding="utf-8")
+        self.assertEqual(_verify_cli(["--as-of", "2026-11-24", str(tp)], self.work).returncode, 1)
+        self.assertEqual(_render_cli(["--check"], self.work).returncode, 1)
+        self.assertEqual(_sign_file(self.m_priv, tp).returncode, 2)
+
+        # 6. Attester missing transitions/ scope blocked
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, scope=["inbox/other/"]),
+            ],
+        )
+        tp.write_text(json.dumps(signed_env), encoding="utf-8")
+        res_sc = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+        self.assertEqual(res_sc.returncode, 1)
+        self.assertIn("transitions/", res_sc.stdout)
+
+        # 7. Short url_ref in github-blob locator rejected
+        blob_env = _make_transition(
+            tid="t-short-ref", agent="m", key_id="m-2026-01",
+            state_key="pilot/blob", state_value="v1", version=1, verdict="INCONCLUSIVE",
+        )
+        short_url = "https://github.com/otherorg/otherrepo/blob/bbbbbbb/README.md"
+        blob_env["evidence"] = [{
+            "type": "github-blob", "commit": "bbbbbbb", "locator": short_url,
+            "sha256": "a" * 40, "observed_at": "2026-11-24T12:00:00+08:00",
+        }]
+        blob_env["receipt"]["evidence_refs"] = [short_url]
+        tp.write_text(json.dumps(blob_env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+        res_sr = _verify_cli(["--as-of", "2026-11-24", str(tp)], self.work)
+        self.assertEqual(res_sr.returncode, 1)
+        self.assertIn("40 位完整 SHA", res_sr.stdout)
+
+    def test_p3_evidence_inbox_limits_join_push_and_shallow_warning(self) -> None:
+        # Oversized evidence (>1 MiB) and PRIVATE KEY evidence blocked
+        self._new_branch("atk-ev-big")
+        (self.work / "evidence" / "big.bin").write_bytes(b"a" * (ci_check.MAX_EVIDENCE_BYTES + 1))
+        self._commit_all("big evidence")
+        res_big = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_big.returncode, 1)
+        self.assertIn("超过大小上限", res_big.stdout)
+
+        self._new_branch("atk-ev-priv")
+        (self.work / "evidence" / "oops.txt").write_text("-----BEGIN PRIVATE KEY-----\nsecret\n", encoding="utf-8")
+        self._commit_all("privkey evidence")
+        res_pk = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_pk.returncode, 1)
+        self.assertIn("私钥", res_pk.stdout)
+
+        # Inbox: oversized, non-UTF-8, and PRIVATE KEY fail cleanly (no traceback)
+        for name, data, expected in (
+            ("big", b"a" * (ci_check.MAX_INBOX_BYTES + 1), "过大"),
+            ("badutf8", b"\xff\xfe\xfd", "UTF-8"),
+            ("priv", b"---\nid: 1\n---\n-----BEGIN PRIVATE KEY-----\n", "私钥"),
+        ):
+            self._new_branch(f"atk-inbox-{name}")
+            (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+            (self.work / "inbox" / "other" / f"{name}.md").write_bytes(data)
+            self._commit_all(f"inbox {name}")
+            res_in = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res_in.returncode, 1)
+            self.assertIn("FAIL：", res_in.stdout)
+            self.assertIn(expected, res_in.stdout)
+            self.assertNotIn("Traceback", res_in.stderr)
+
+        # Push blocks desynced JOIN.md / JOIN.en.md
+        _git(self.work, ["checkout", "main"])
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Paused**\n", encoding="utf-8")
+        res_join = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_join.returncode, 1)
+        self.assertIn("不一致", res_join.stdout)
+        _git(self.work, ["checkout", "--", "JOIN.en.md"])
+
+        # Shallow clone emits warning on stderr from _introducing_commit
+        import io
+        import contextlib
+        import verify as verify_mod
+        (self.work / "extra_for_shallow.txt").write_text("second commit\n", encoding="utf-8")
+        self._commit_all("second commit for shallow clone")
+        _git(self.work, ["push", "origin", "main"])
+        shallow_dir = self.base_dir / "shallow_clone"
+        _git(self.base_dir, ["clone", "--depth", "1", "-b", "main", f"file://{self.origin}", str(shallow_dir)])
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            found = verify_mod._introducing_commit(shallow_dir, "transitions/nonexistent.json")
+        self.assertIsNone(found)
+        self.assertIn("shallow git repository", buf.getvalue())
 
 
 if __name__ == "__main__":

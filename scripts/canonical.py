@@ -25,13 +25,32 @@ import json
 import re
 from typing import Any
 
-_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+=*$")
+MAX_SAFE_INT = (1 << 53) - 1
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"JSON 含重复字段名：{k!r}")
+        obj[k] = v
+    return obj
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON while rejecting duplicate keys in any object."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
 
 
 def _validate_no_floats(obj: Any, path: str = "$") -> None:
     if isinstance(obj, float):
         raise ValueError(
             f"v0.1 canonical JSON 禁止浮点数（{path}={obj!r}），请改用整数或字符串"
+        )
+    if isinstance(obj, int) and not isinstance(obj, bool) and abs(obj) > MAX_SAFE_INT:
+        raise ValueError(
+            f"v0.1 canonical JSON 禁止超出 IEEE 754 安全整数范围的整数（{path}={obj!r}），请改用字符串"
         )
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -116,6 +135,12 @@ def b64url_encode(raw: bytes) -> str:
 
 def b64url_decode(value: str) -> bytes:
     if not isinstance(value, str) or not value or not _B64URL_RE.match(value):
-        raise ValueError("signature.value 不是合法的 base64url 字符串")
+        raise ValueError("signature.value 不是合法的无填充 base64url 字符串")
     padded = value + "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(padded.encode("ascii"))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("signature.value 不是合法的无填充 base64url 字符串") from exc
+    if b64url_encode(raw) != value:
+        raise ValueError("signature.value 不是规范的无填充 base64url 字符串")
+    return raw

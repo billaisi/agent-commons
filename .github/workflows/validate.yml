@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Base branch code only (main for PRs, the pushed commit for push).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && github.ref || github.base_ref }}
           path: base
@@ -27,12 +27,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install deps
-        run: pip install pyyaml
+        run: pip install --only-binary=:all: pyyaml==6.0.5
 
       - name: Run protocol and governance checks (base scripts only)
         env:
@@ -40,6 +40,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
@@ -48,11 +49,24 @@ jobs:
             case "$PR_NUMBER" in
               ''|*[!0-9]*) echo "invalid PR number: $PR_NUMBER" >&2; exit 1 ;;
             esac
-            # Fetch PR head as data; never execute anything from it.
+            if [[ ! "$PR_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "invalid PR head SHA: $PR_HEAD_SHA" >&2
+              exit 1
+            fi
+            # Fetch PR head as data; verify fetched SHA matches the triggering event (TOCTOU defense).
             git -C base fetch --no-tags origin "$BASE"
             git -C base fetch --no-tags origin \
               "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
-            git -C base worktree add --detach ../pr refs/remotes/pr/head
+            FETCHED_SHA="$(git -C base rev-parse refs/remotes/pr/head)"
+            if [ "${FETCHED_SHA,,}" != "${PR_HEAD_SHA,,}" ]; then
+              echo "PR head moved during check: expected=$PR_HEAD_SHA fetched=$FETCHED_SHA" >&2
+              exit 1
+            fi
+            git -C base \
+              -c core.symlinks=false \
+              -c filter.lfs.smudge=cat \
+              -c filter.lfs.process= \
+              worktree add --detach ../pr "$PR_HEAD_SHA"
             python3 base/scripts/ci_check.py \
               --event pull_request \
               --repo-root pr \
